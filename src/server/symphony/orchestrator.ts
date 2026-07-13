@@ -5,6 +5,7 @@ import { nowIso, secondsBetween } from './clock'
 import { SymphonyError, toErrorPayload } from './errors'
 import { summarizeCodexRuntimeMessage } from './codexEventSummary'
 import { GithubTracker } from './githubTracker'
+import { hermesGithubWorkflowErrors, inspectGithubRepositoryPreflight } from './githubPreflight'
 import { LinearTracker } from './linearTracker'
 import { readIssueSessionLogs, structuredLogPath, writeStructuredLog } from './logger'
 import { MemoryTracker } from './memoryTracker'
@@ -91,6 +92,10 @@ type RetryEntry = {
 type BlockedEntry = {
   issue: Issue
   reason: string
+  pause_question: string
+  pause_persisted: boolean
+  pause_in_flight: boolean
+  durable_pause: boolean
   blocked_at: string
   workspace_path: string | null
   worker_host: string | null
@@ -177,6 +182,7 @@ export class SymphonyOrchestrator {
 
     try {
       await this.reloadWorkflow({ startup: true })
+      await this.assertGithubPreflight()
       await this.startupTerminalWorkspaceCleanup()
       this.watchWorkflow()
       this.status = 'running'
@@ -413,6 +419,43 @@ export class SymphonyOrchestrator {
     }
   }
 
+  private async assertGithubPreflight(): Promise<void> {
+    const config = this.config
+    if (!config || config.tracker.kind !== 'github') {
+      return
+    }
+
+    const workflowErrors = hermesGithubWorkflowErrors(config)
+    const repositoryResult = workflowErrors.length === 0
+      ? await inspectGithubRepositoryPreflight({
+          repository: config.tracker.repository,
+          ghCommand: config.tracker.gh_command,
+          cwd: config.workflow_directory,
+        })
+      : null
+    const errors = [...workflowErrors, ...(repositoryResult?.errors ?? [])]
+    if (
+      splitEnvironmentList(process.env.DISCORD_ALLOWED_USERS).length === 0
+      && splitEnvironmentList(process.env.DISCORD_OWNER_USERS).length === 0
+    ) {
+      errors.push({
+        code: 'authorized_actors_missing',
+        message: 'DISCORD_ALLOWED_USERS or DISCORD_OWNER_USERS is required for Hermes candidates',
+      })
+    }
+    if (errors.length > 0) {
+      throw new SymphonyError(
+        'github_preflight_failed',
+        `GitHub preflight failed: ${errors.map((error) => error.code).join(', ')}`,
+        { details: { errors } },
+      )
+    }
+    if (repositoryResult?.repository) {
+      config.tracker.repository ??= repositoryResult.repository
+      process.env.GITHUB_REPOSITORY ??= repositoryResult.repository
+    }
+  }
+
   private async startupTerminalWorkspaceCleanup(): Promise<void> {
     if (!this.config || !this.tracker) {
       return
@@ -509,6 +552,14 @@ export class SymphonyOrchestrator {
       await this.reconcileRunningIssues()
 
       if (!this.config || !this.tracker || this.configErrors.length > 0) {
+        return
+      }
+
+      if (
+        this.config.tracker.kind === 'github'
+        && this.claimed.size > this.running.size
+      ) {
+        this.recordEvent('poll_completed', 'GitHub FIFO head is waiting to retry or pause')
         return
       }
 
@@ -627,8 +678,15 @@ export class SymphonyOrchestrator {
         this.blocked.delete(issue.id)
         this.claimed.delete(issue.id)
         this.recordEvent('blocked_released', issueIneligibilityReason(issue, this.config), issue.identifier)
+      } else if (entry.pause_persisted && entry.durable_pause) {
+        this.blocked.delete(issue.id)
+        this.claimed.delete(issue.id)
+        this.recordEvent('pause_resumed', 'issue became eligible again', issue.identifier)
       } else {
         entry.issue = issue
+        if (!entry.pause_persisted) {
+          void this.persistBlockedPause(issue.id)
+        }
       }
     }
   }
@@ -648,12 +706,8 @@ export class SymphonyOrchestrator {
         entry.status = 'Stalled'
         entry.worker_abort.abort()
         this.recordEvent('stall_detected', entry.issue.identifier, entry.issue.identifier)
-        this.scheduleRetry(entry.issue, nextAttempt(entry.retry_attempt), 'stalled session', {
-          lastAttemptStatus: 'Stalled',
-          workspacePath: entry.workspace_path,
-          workerHost: entry.worker_host,
-        })
         this.closeRunningEntry(issueId)
+        this.retryOrPause(entry, 'stalled session', 'Stalled')
       }
     }
   }
@@ -918,6 +972,10 @@ export class SymphonyOrchestrator {
     this.blocked.set(issueId, {
       issue: entry.issue,
       reason,
+      pause_question: blockingPauseQuestion(event.event, reason, event.timestamp),
+      pause_persisted: false,
+      pause_in_flight: false,
+      durable_pause: false,
       blocked_at: event.timestamp,
       workspace_path: entry.workspace_path,
       worker_host: entry.worker_host,
@@ -933,6 +991,39 @@ export class SymphonyOrchestrator {
     this.closeRunningEntry(issueId)
     this.claimed.add(issueId)
     this.recordEvent('run_blocked', reason, entry.issue.identifier)
+    void this.persistBlockedPause(issueId)
+  }
+
+  private async persistBlockedPause(issueId: string): Promise<void> {
+    const entry = this.blocked.get(issueId)
+    const tracker = this.tracker
+    const config = this.config
+    if (!entry || !tracker || !config || entry.pause_persisted || entry.pause_in_flight) {
+      return
+    }
+
+    entry.pause_in_flight = true
+    const durablePause = typeof tracker.pauseIssue === 'function'
+    try {
+      if (durablePause) {
+        await tracker.pauseIssue!(issueId, entry.pause_question, config)
+      } else {
+        await tracker.createComment(issueId, entry.pause_question, config)
+      }
+
+      if (this.blocked.get(issueId) !== entry) {
+        return
+      }
+      entry.pause_persisted = true
+      entry.durable_pause = durablePause
+      this.claimed.delete(issueId)
+      this.recordEvent('issue_paused', durablePause ? 'tracker pause persisted' : 'pause comment persisted', entry.issue.identifier)
+    } catch (error) {
+      this.lastError = toErrorPayload(error)
+      this.recordEvent('pause_persist_failed', this.lastError.message, entry.issue.identifier)
+    } finally {
+      entry.pause_in_flight = false
+    }
   }
 
   private applyTokenUsage(entry: RunningEntry, usage: Partial<TokenTotals>): void {
@@ -975,7 +1066,7 @@ export class SymphonyOrchestrator {
         issueEligibleForRun(entry.issue, this.config)
 
       if (stillEligible) {
-        this.scheduleRetry(entry.issue, 1, null, {
+        this.scheduleRetry(entry.issue, entry.retry_attempt ?? 0, null, {
           continuation: true,
           lastAttemptStatus: 'Succeeded',
           workspacePath: entry.workspace_path,
@@ -992,22 +1083,58 @@ export class SymphonyOrchestrator {
 
     const payload = workerFailurePayload(reason)
     this.lastError = payload
+    this.retryOrPause(entry, payload.message, terminalStatusForError(reason))
+  }
+
+  private retryOrPause(
+    entry: RunningEntry,
+    error: string,
+    lastAttemptStatus: Extract<RunAttemptStatus, 'Failed' | 'TimedOut' | 'Stalled'>,
+  ): void {
+    const issueId = entry.issue.id
     const attempt = nextAttempt(entry.retry_attempt)
-    const lastAttemptStatus = terminalStatusForError(reason)
     entry.status = lastAttemptStatus
     this.restartCounts.set(issueId, (this.restartCounts.get(issueId) ?? 0) + 1)
 
-    if (this.status === 'running') {
-      this.scheduleRetry(entry.issue, attempt, payload.message, {
+    if (this.status !== 'running' || !this.config) {
+      this.claimed.delete(issueId)
+    } else if (attempt > this.config.agent.max_retry_attempts) {
+      const reason = `retry budget exhausted after ${this.config.agent.max_retry_attempts} retry attempts: ${error}`
+      this.blocked.set(issueId, {
+        issue: entry.issue,
+        reason,
+        pause_question: retryBudgetPauseQuestion(
+          this.config.agent.max_retry_attempts,
+          lastAttemptStatus,
+          error,
+          entry.workspace_path,
+        ),
+        pause_persisted: false,
+        pause_in_flight: false,
+        durable_pause: false,
+        blocked_at: nowIso(),
+        workspace_path: entry.workspace_path,
+        worker_host: entry.worker_host,
+        session_id: entry.session_id,
+        thread_id: entry.thread_id,
+        turn_id: entry.turn_id,
+        codex_app_server_pid: entry.codex_app_server_pid,
+        last_event: entry.last_codex_event,
+        last_message: entry.last_codex_message,
+        last_event_at: entry.last_codex_timestamp,
+      })
+      this.claimed.add(issueId)
+      this.recordEvent('retry_budget_exhausted', reason, entry.issue.identifier)
+      void this.persistBlockedPause(issueId)
+    } else {
+      this.scheduleRetry(entry.issue, attempt, error, {
         lastAttemptStatus,
         workspacePath: entry.workspace_path,
         workerHost: entry.worker_host,
       })
-    } else {
-      this.claimed.delete(issueId)
     }
 
-    this.recordEvent('worker_failed', payload.message, entry.issue.identifier)
+    this.recordEvent('worker_failed', error, entry.issue.identifier)
   }
 
   private scheduleRetry(
@@ -1067,7 +1194,7 @@ export class SymphonyOrchestrator {
       await this.reloadWorkflow({ startup: false })
     }
     if (!this.config || !this.tracker || this.configErrors.length > 0) {
-      this.scheduleRetry(retry.issue, retry.attempt + 1, this.configErrors[0]?.message ?? 'workflow reload failed', {
+      this.scheduleRetry(retry.issue, retry.attempt, this.configErrors[0]?.message ?? 'workflow reload failed', {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
@@ -1082,8 +1209,7 @@ export class SymphonyOrchestrator {
       candidates = await this.tracker.fetchCandidateIssues(this.config)
     } catch (error) {
       this.lastError = toErrorPayload(error)
-      const next = retry.attempt + 1
-      this.scheduleRetry(retry.issue, next, 'retry poll failed', {
+      this.scheduleRetry(retry.issue, retry.attempt, 'retry poll failed', {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
@@ -1099,7 +1225,7 @@ export class SymphonyOrchestrator {
     }
 
     if (this.availableSlots() <= 0) {
-      this.scheduleRetry(issue, retry.attempt + 1, 'no available orchestrator slots', {
+      this.scheduleRetry(issue, retry.attempt, 'no available orchestrator slots', {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
@@ -1108,7 +1234,7 @@ export class SymphonyOrchestrator {
     }
 
     if (!this.stateSlotAvailable(issue.state)) {
-      this.scheduleRetry(issue, retry.attempt + 1, 'no available orchestrator slots', {
+      this.scheduleRetry(issue, retry.attempt, 'no available orchestrator slots', {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
@@ -1118,7 +1244,7 @@ export class SymphonyOrchestrator {
 
     const workerHost = this.selectWorkerHost(retry.worker_host)
     if (workerHost === noWorkerCapacity) {
-      this.scheduleRetry(issue, retry.attempt + 1, 'no available orchestrator slots', {
+      this.scheduleRetry(issue, retry.attempt, 'no available orchestrator slots', {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
@@ -1132,7 +1258,7 @@ export class SymphonyOrchestrator {
       return
     }
 
-    this.dispatchIssue(issue, retry.attempt, workerHost)
+    this.dispatchIssue(issue, retry.attempt === 0 ? null : retry.attempt, workerHost)
   }
 
   private shouldDispatch(issue: Issue, options?: { ignoreClaimed?: boolean }): boolean {
@@ -1145,6 +1271,10 @@ export class SymphonyOrchestrator {
     }
 
     if (this.running.has(issue.id)) {
+      return false
+    }
+
+    if (this.blocked.has(issue.id)) {
       return false
     }
 
@@ -1480,6 +1610,45 @@ function workerFailurePayload(error: unknown): SymphonyErrorPayload {
   }
 }
 
+function blockingPauseQuestion(event: string, reason: string, pausedAt: string): string {
+  return [
+    '## Hermes Question',
+    '',
+    'The worker needs operator input before it can continue.',
+    '',
+    `Blocking event: ${pauseEvidence(event)}`,
+    `Evidence: ${pauseEvidence(reason)}`,
+    `Paused at: ${pauseEvidence(pausedAt)}`,
+    '',
+    'Reply with the missing decision or permission, then resume this task.',
+  ].join('\n')
+}
+
+function retryBudgetPauseQuestion(
+  maxRetryAttempts: number,
+  lastAttemptStatus: RunAttemptStatus,
+  error: string,
+  workspacePath: string | null,
+): string {
+  return [
+    '## Hermes Question',
+    '',
+    `The worker exhausted its retry budget (${maxRetryAttempts} retry attempts).`,
+    '',
+    `Last attempt status: ${lastAttemptStatus}`,
+    `Failure evidence: ${pauseEvidence(error)}`,
+    `Paused at: ${nowIso()}`,
+    ...(workspacePath ? [`Preserved workspace: ${pauseEvidence(workspacePath)}`] : []),
+    '',
+    'Please provide guidance or fix the external condition, then resume this task.',
+  ].join('\n')
+}
+
+function pauseEvidence(value: string): string {
+  const normalized = value.replaceAll('\0', '').replace(/\s+/g, ' ').trim()
+  return normalized.slice(0, 2000) || 'No additional evidence was reported.'
+}
+
 function isBlockingAgentEvent(event: string): boolean {
   const normalized = event.trim().toLowerCase()
   return (
@@ -1610,6 +1779,10 @@ function retryRestartCount(attempt: number | null | undefined): number {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function splitEnvironmentList(value: string | undefined): Array<string> {
+  return (value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
 }
 
 function nextPollInMs(nextPollDueAtMs: number | null): number | null {

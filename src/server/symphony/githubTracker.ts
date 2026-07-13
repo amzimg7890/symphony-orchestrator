@@ -27,6 +27,11 @@ type GithubIssuePayload = {
   updatedAt?: string | null
 }
 
+type GithubPausePayload = {
+  comments?: Array<{ body?: string | null }> | null
+  labels?: GithubIssuePayload['labels']
+}
+
 const execFileAsync = promisify(execFile)
 const ISSUE_JSON_FIELDS = [
   'number',
@@ -56,7 +61,9 @@ export class GithubTracker implements IssueTracker {
     const issues = await this.fetchIssuesForStates(config.tracker.active_states, config, {
       filterRequiredLabels: true,
     })
-    return issues.filter((issue) => issue.assigned_to_worker)
+    return issues.filter(
+      (issue) => issue.assigned_to_worker && authorizedHermesCandidate(issue, config),
+    )
   }
 
   async fetchIssuesByStates(states: Array<string>, config: EffectiveConfig): Promise<Array<Issue>> {
@@ -133,6 +140,30 @@ export class GithubTracker implements IssueTracker {
       ['issue', state === 'closed' ? 'close' : 'reopen', String(issueNumber), ...repoArgs(config)],
       config,
     )
+  }
+
+  async pauseIssue(issueId: string, question: string, config: EffectiveConfig): Promise<void> {
+    const issueNumber = requireGithubIssueNumber(issueId)
+    const payload = await this.githubJson<GithubPausePayload>(
+      ['issue', 'view', String(issueNumber), ...repoArgs(config), '--json', 'comments,labels'],
+      config,
+    )
+    const normalizedQuestion = question.trim()
+    const alreadyCommented = payload.comments?.some(
+      (comment) => comment.body?.trim() === normalizedQuestion,
+    ) ?? false
+
+    if (!alreadyCommented) {
+      await this.createComment(issueId, question, config)
+    }
+
+    const hermesLabel = normalizeLabels(payload.labels).find((label) => label === 'hermes')
+    if (hermesLabel) {
+      await this.runGithub(
+        ['issue', 'edit', String(issueNumber), ...repoArgs(config), '--remove-label', hermesLabel],
+        config,
+      )
+    }
   }
 
   private async fetchIssuesForStates(
@@ -330,9 +361,11 @@ function normalizeGithubIssue(
     identifier: `GH-${issueNumber}`,
     title: payload.title,
     description: payload.body ?? null,
-    priority: priorityFromLabels(labels),
+    // GitHub's queue contract is strict FIFO. Labels such as `priority: 1` are
+    // ordinary task metadata and must not affect dispatch order.
+    priority: null,
     state,
-    branch_name: null,
+    branch_name: `codex/GH-${issueNumber}-task`,
     url: payload.url ?? issueUrlFromConfig(config, issueNumber),
     assignee_id: assignees[0] ?? null,
     assigned_to_worker: assignedToWorker(assignees, assigneeFilter),
@@ -377,14 +410,37 @@ function assignedToWorker(assignees: Array<string>, assigneeFilter: Set<string> 
   return assignees.some((assignee) => assigneeFilter.has(assignee))
 }
 
-function priorityFromLabels(labels: Array<string>): number | null {
-  for (const label of labels) {
-    const match = label.match(/^priority[:/\-\s]+([0-9]+)$/)
-    if (match?.[1]) {
-      return Number(match[1])
-    }
+function authorizedHermesCandidate(issue: Issue, config: EffectiveConfig): boolean {
+  if (config.tracker.required_labels.length !== 1 || config.tracker.required_labels[0] !== 'hermes') {
+    return true
   }
-  return null
+
+  const raw = issue.description?.match(/<!--\s*hermes:(\{[\s\S]*?\})\s*-->/)?.[1]
+  if (!raw) {
+    return false
+  }
+  try {
+    const marker = JSON.parse(raw) as Record<string, unknown>
+    if (
+      marker.source !== 'discord'
+      || typeof marker.channel_id !== 'string'
+      || typeof marker.message_id !== 'string'
+      || typeof marker.actor_id !== 'string'
+    ) {
+      return false
+    }
+    const allowedActors = new Set([
+      ...splitEnvironmentList(process.env.DISCORD_ALLOWED_USERS),
+      ...splitEnvironmentList(process.env.DISCORD_OWNER_USERS),
+    ])
+    return allowedActors.has(marker.actor_id)
+  } catch {
+    return false
+  }
+}
+
+function splitEnvironmentList(value: string | undefined): Array<string> {
+  return (value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
 }
 
 function githubCliStatesForStateNames(states: Array<string>): Array<'open' | 'closed'> {

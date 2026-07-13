@@ -29,6 +29,7 @@ describe('GitHub workflow check script', () => {
         '  kind: memory',
         'agent:',
         '  runner: codex',
+        '  max_concurrent_agents: 1',
         'demo:',
         '  mock_tracker: false',
         '---',
@@ -63,7 +64,7 @@ describe('GitHub workflow check script', () => {
         '  repo: owner/repo',
         `  gh_command: '${yamlSingleQuoted(gh.command)}'`,
         '  required_labels:',
-        '    - codex',
+        '    - hermes',
         '  assignee: me',
         '  active_states:',
         '    - Open',
@@ -71,6 +72,7 @@ describe('GitHub workflow check script', () => {
         '    - Closed',
         'agent:',
         '  runner: codex',
+        '  max_concurrent_agents: 1',
         'demo:',
         '  mock_tracker: false',
         '---',
@@ -96,7 +98,7 @@ describe('GitHub workflow check script', () => {
         kind: 'github',
         repository: 'owner/repo',
         repository_source: 'workflow',
-        required_labels: ['codex'],
+        required_labels: ['hermes'],
         active_states: ['Open'],
         terminal_states: ['Closed'],
         assignee: 'me',
@@ -110,6 +112,100 @@ describe('GitHub workflow check script', () => {
         candidate_issue_identifiers: ['GH-10'],
       },
       ready_for_existing_issue_run: true,
+      gh: {
+        repository: 'owner/repo',
+        default_branch: 'main',
+        write_permission: true,
+        auto_merge_enabled: true,
+        squash_merge_enabled: true,
+        required_checks: ['test'],
+        required_approvals: 0,
+        hermes_label_exists: true,
+      },
+    })
+  })
+
+  it('fails when repository protections do not satisfy the Hermes preflight', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-check-github-preflight-'))
+    cleanupDirs.push(dir)
+    const workflowPath = path.join(dir, 'WORKFLOW.github.md')
+    const gh = await fakeGh(dir)
+    await writeFile(
+      workflowPath,
+      [
+        '---',
+        'tracker:',
+        '  kind: github',
+        '  repo: owner/repo',
+        `  gh_command: '${yamlSingleQuoted(gh.command)}'`,
+        '  required_labels: [hermes]',
+        '  active_states: [Open]',
+        '  terminal_states: [Closed]',
+        'agent:',
+        '  runner: codex',
+        '  max_concurrent_agents: 1',
+        'demo:',
+        '  mock_tracker: false',
+        '---',
+        'Check GitHub workflow.',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const result = await runCheck({
+      args: ['--workflow', workflowPath, '--dotenv', path.join(dir, 'missing.env')],
+      env: {
+        ...gh.env,
+        FAKE_GH_AUTO_MERGE: 'false',
+        FAKE_GH_REQUIRED_APPROVALS: '1',
+        FAKE_GH_REQUIRED_CHECKS: 'false',
+        FAKE_GH_HERMES_LABEL: 'false',
+      },
+    })
+
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      ok: false,
+      errors: [
+        { code: 'auto_merge_disabled' },
+        { code: 'required_checks_missing' },
+        { code: 'human_approval_required' },
+        { code: 'hermes_label_missing' },
+      ],
+    })
+  })
+
+  it('requires a single worker for the Hermes queue', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-check-github-concurrency-'))
+    cleanupDirs.push(dir)
+    const workflowPath = path.join(dir, 'WORKFLOW.github.md')
+    await writeFile(
+      workflowPath,
+      [
+        '---',
+        'tracker:',
+        '  kind: github',
+        '  repo: owner/repo',
+        '  required_labels: [hermes]',
+        'agent:',
+        '  runner: codex',
+        '  max_concurrent_agents: 2',
+        'demo:',
+        '  mock_tracker: false',
+        '---',
+        'Check GitHub workflow.',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const result = await runCheck({
+      args: ['--workflow', workflowPath, '--dotenv', path.join(dir, 'missing.env')],
+      env: (await fakeGh(dir)).env,
+    })
+
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.stderr)).toMatchObject({
+      errors: [{ code: 'invalid_agent_concurrency' }],
     })
   })
 })
@@ -123,16 +219,31 @@ async function fakeGh(dir: string): Promise<{ command: string; env: Record<strin
       "const writeJson = (value) => process.stdout.write(`${JSON.stringify(value)}\\n`)",
       "if (args[0] === 'auth' && args[1] === 'status') { process.stdout.write('logged in\\n'); process.exit(0) }",
       "if (args[0] === 'api' && args[1] === 'user') { process.stdout.write('amzimg\\n'); process.exit(0) }",
+      "if (args[0] === 'api' && args[1] === 'repos/owner/repo') {",
+      "  writeJson({ default_branch: 'main', allow_auto_merge: process.env.FAKE_GH_AUTO_MERGE !== 'false', allow_squash_merge: true, permissions: { push: true } })",
+      "  process.exit(0)",
+      "}",
+      "if (args[0] === 'api' && args[1] === 'repos/owner/repo/rules/branches/main') {",
+      "  const checks = process.env.FAKE_GH_REQUIRED_CHECKS === 'false' ? [] : [{ context: 'test' }]",
+      "  const approvals = Number(process.env.FAKE_GH_REQUIRED_APPROVALS ?? '0')",
+      "  writeJson([{ type: 'required_status_checks', parameters: { required_status_checks: checks } }, { type: 'pull_request', parameters: { required_approving_review_count: approvals } }])",
+      "  process.exit(0)",
+      "}",
+      "if (args[0] === 'api' && args[1] === 'repos/owner/repo/branches/main/protection') { process.stderr.write('not protected (HTTP 404)\\n'); process.exit(1) }",
+      "if (args[0] === 'api' && args[1] === 'repos/owner/repo/labels/hermes') {",
+      "  if (process.env.FAKE_GH_HERMES_LABEL === 'false') { process.stderr.write('not found (HTTP 404)\\n'); process.exit(1) }",
+      "  writeJson({ name: 'hermes' }); process.exit(0)",
+      "}",
       "if (args[0] === 'repo' && args[1] === 'view') { writeJson({ nameWithOwner: 'owner/repo' }); process.exit(0) }",
       "if (args[0] === 'issue' && args[1] === 'list') {",
       "  const state = args[args.indexOf('--state') + 1]",
       "  if (state === 'closed') {",
-      "    writeJson([{ number: 12, title: 'Closed issue', body: null, state: 'CLOSED', url: 'https://github.test/owner/repo/issues/12', labels: [{ name: 'codex' }], assignees: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' }])",
+      "    writeJson([{ number: 12, title: 'Closed issue', body: null, state: 'CLOSED', url: 'https://github.test/owner/repo/issues/12', labels: [{ name: 'hermes' }], assignees: [], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' }])",
       "    process.exit(0)",
       "  }",
       "  writeJson([",
-      "    { number: 10, title: 'First issue', body: 'Body', state: 'OPEN', url: 'https://github.test/owner/repo/issues/10', labels: [{ name: 'codex' }], assignees: [{ login: 'amzimg' }], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' },",
-      "    { number: 11, title: 'Second issue', body: 'Body', state: 'OPEN', url: 'https://github.test/owner/repo/issues/11', labels: [{ name: 'codex' }, { name: 'backend' }], assignees: [{ login: 'someone-else' }], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' }",
+      "    { number: 10, title: 'First issue', body: '<!-- hermes:{\"source\":\"discord\",\"channel_id\":\"channel-1\",\"thread_id\":\"channel-1\",\"message_id\":\"message-1\",\"actor_id\":\"actor-1\"} -->', state: 'OPEN', url: 'https://github.test/owner/repo/issues/10', labels: [{ name: 'hermes' }], assignees: [{ login: 'amzimg' }], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' },",
+      "    { number: 11, title: 'Second issue', body: 'Body', state: 'OPEN', url: 'https://github.test/owner/repo/issues/11', labels: [{ name: 'hermes' }, { name: 'backend' }], assignees: [{ login: 'someone-else' }], createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-02T00:00:00Z' }",
       "  ])",
       "  process.exit(0)",
       "}",
@@ -156,6 +267,7 @@ async function fakeGh(dir: string): Promise<{ command: string; env: Record<strin
     env: {
       PATH: pathValue,
       Path: pathValue,
+      DISCORD_ALLOWED_USERS: 'actor-1',
     },
   }
 }

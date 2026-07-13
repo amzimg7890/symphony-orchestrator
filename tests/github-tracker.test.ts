@@ -38,6 +38,8 @@ describe('GitHub tracker adapter', () => {
     expect(issues[0]).toMatchObject({
       id: '2',
       state: 'Open',
+      priority: null,
+      branch_name: 'codex/GH-2-task',
       labels: ['codex', 'backend'],
       url: 'https://github.com/openai/symphony/issues/2',
       assigned_to_worker: true,
@@ -62,6 +64,29 @@ describe('GitHub tracker adapter', () => {
         ],
       },
     ])
+  })
+
+  it('ignores priority labels and keeps the branch stable when the issue title changes', async () => {
+    const config = resolveConfig([])
+    let fetchCount = 0
+    const tracker = new GithubTracker(async () => ({
+      stdout: JSON.stringify([
+        githubIssue({
+          number: 42,
+          title: fetchCount++ === 0 ? 'Original title' : 'Completely different title',
+          labels: ['codex', 'priority: 1'],
+        }),
+        githubIssue({ number: 43, title: '修复支付流程', labels: ['codex', 'priority/9'] }),
+      ]),
+      stderr: '',
+    }))
+
+    const firstFetch = await tracker.fetchCandidateIssues(config)
+    const secondFetch = await tracker.fetchCandidateIssues(config)
+
+    expect(firstFetch.map((issue) => issue.priority)).toEqual([null, null])
+    expect(firstFetch.map((issue) => issue.branch_name)).toEqual(['codex/GH-42-task', 'codex/GH-43-task'])
+    expect(secondFetch.map((issue) => issue.branch_name)).toEqual(firstFetch.map((issue) => issue.branch_name))
   })
 
   it('maps Todo/In Progress and Done aliases onto GitHub open and closed states', async () => {
@@ -92,6 +117,38 @@ describe('GitHub tracker adapter', () => {
     expect(calls[1]).toContain('closed')
     expect(calls[2]).toEqual(['issue', 'close', '4', '--repo', 'openai/symphony'])
     expect(calls[3]).toEqual(['issue', 'reopen', '5', '--repo', 'openai/symphony'])
+  })
+
+  it('runs Hermes candidates only when the Discord marker actor is authorized', async () => {
+    const previousRequesters = process.env.DISCORD_ALLOWED_USERS
+    const previousOwners = process.env.DISCORD_OWNER_USERS
+    process.env.DISCORD_ALLOWED_USERS = 'actor-1'
+    process.env.DISCORD_OWNER_USERS = 'owner-1'
+    const config = resolveConfig([])
+    config.tracker.required_labels = ['hermes']
+    const marker = (actorId: string) =>
+      `<!-- hermes:{"source":"discord","channel_id":"channel-1","thread_id":"channel-1","message_id":"message-1","actor_id":"${actorId}"} -->`
+    const tracker = new GithubTracker(async () => ({
+      stdout: JSON.stringify([
+        githubIssue({ number: 1, body: marker('actor-1'), labels: ['hermes'] }),
+        githubIssue({ number: 2, body: marker('owner-1'), labels: ['hermes'] }),
+        githubIssue({ number: 3, body: marker('unknown'), labels: ['hermes'] }),
+        githubIssue({ number: 4, body: 'manual issue', labels: ['hermes'] }),
+      ]),
+      stderr: '',
+    }))
+
+    try {
+      expect((await tracker.fetchCandidateIssues(config)).map((issue) => issue.identifier)).toEqual([
+        'GH-1',
+        'GH-2',
+      ])
+    } finally {
+      if (previousRequesters === undefined) delete process.env.DISCORD_ALLOWED_USERS
+      else process.env.DISCORD_ALLOWED_USERS = previousRequesters
+      if (previousOwners === undefined) delete process.env.DISCORD_OWNER_USERS
+      else process.env.DISCORD_OWNER_USERS = previousOwners
+    }
   })
 
   it('filters assignee=me through gh api user and preserves requested state order', async () => {
@@ -193,6 +250,42 @@ describe('GitHub tracker adapter', () => {
     expect((error as SymphonyError).code).toBe('github_cli_status')
     expect((error as SymphonyError).message).toContain('issue not found')
   })
+
+  it('persists a Hermes pause idempotently and removes only the Hermes label', async () => {
+    const config = resolveConfig([])
+    const calls: Array<Array<string>> = []
+    const comments: Array<string> = []
+    let paused = false
+    const tracker = new GithubTracker(async (_command, args) => {
+      calls.push(args)
+      if (args[1] === 'view') {
+        return {
+          stdout: JSON.stringify({
+            comments: comments.map((body) => ({ body })),
+            labels: paused ? ['backend'] : ['hermes', 'backend'],
+          }),
+          stderr: '',
+        }
+      }
+      if (args[1] === 'comment') {
+        comments.push(args.at(-1) ?? '')
+      }
+      if (args[1] === 'edit') {
+        paused = true
+      }
+      return { stdout: '', stderr: '' }
+    })
+    const question = '## Hermes Question\n\nLast failure: network unavailable'
+
+    await tracker.pauseIssue('GH-4', question, config)
+    await tracker.pauseIssue('4', question, config)
+
+    expect(comments).toEqual([question])
+    expect(calls.filter((args) => args[1] === 'comment')).toHaveLength(1)
+    expect(calls.filter((args) => args[1] === 'edit')).toEqual([
+      ['issue', 'edit', '4', '--repo', 'openai/symphony', '--remove-label', 'hermes'],
+    ])
+  })
 })
 
 function resolveConfig(extraTrackerLines: Array<string>) {
@@ -222,6 +315,8 @@ function resolveConfig(extraTrackerLines: Array<string>) {
 
 function githubIssue(overrides: Partial<{
   number: number
+  title: string
+  body: string
   state: string
   labels: Array<string | { name?: string | null }>
   assignees: Array<string | { login?: string | null }>
@@ -229,8 +324,8 @@ function githubIssue(overrides: Partial<{
   const number = overrides.number ?? 1
   return {
     number,
-    title: `Issue ${number}`,
-    body: `Body ${number}`,
+    title: overrides.title ?? `Issue ${number}`,
+    body: overrides.body ?? `Body ${number}`,
     state: overrides.state ?? 'OPEN',
     url: `https://github.com/openai/symphony/issues/${number}`,
     labels: overrides.labels ?? [{ name: 'codex' }],

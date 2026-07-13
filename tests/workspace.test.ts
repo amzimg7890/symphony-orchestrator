@@ -310,6 +310,7 @@ function configFixture(
       runner: 'simulated',
       max_concurrent_agents: 1,
       max_turns: 1,
+      max_retry_attempts: 3,
       max_retry_backoff_ms: 10_000,
       max_concurrent_agents_by_state: {},
     },

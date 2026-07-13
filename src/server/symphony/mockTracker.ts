@@ -42,6 +42,19 @@ export class MockLinearTracker implements IssueTracker {
     this.transitionIssue(issueId, stateName)
   }
 
+  async pauseIssue(issueId: string, _question: string, config: EffectiveConfig): Promise<void> {
+    const issue = this.issues.get(issueId)
+    if (!issue) {
+      return
+    }
+    const required = new Set(config.tracker.required_labels.map((label) => label.toLowerCase()))
+    this.issues.set(issueId, {
+      ...issue,
+      labels: issue.labels.filter((label) => !required.has(label.toLowerCase())),
+      updated_at: new Date().toISOString(),
+    })
+  }
+
   transitionIssue(issueId: string, state: string): void {
     const issue = this.issues.get(issueId)
     if (!issue) {

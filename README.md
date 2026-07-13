@@ -268,7 +268,7 @@ tracker:
   repo: owner/repo
   gh_command: gh
   assignee: me
-  required_labels: [codex]
+  required_labels: [hermes]
   active_states: [Open]
   terminal_states: [Closed]
 demo:
@@ -278,8 +278,6 @@ agent:
 codex:
   command: codex app-server
   approval_policy: never
-  turn_sandbox_policy:
-    type: dangerFullAccess
 workspace:
   root: ./symphony_workspaces
 hooks:
@@ -287,7 +285,7 @@ hooks:
   timeout_ms: 600000
 ```
 
-Create or label a GitHub issue with `codex`, then run:
+Create or label a GitHub issue with `hermes`, then run:
 
 ```bash
 npm run workflow:prepare-github-issue -- --workflow ./WORKFLOW.github.md
@@ -306,8 +304,11 @@ The checked-in GitHub workflow uses a `before_run` hook to call
 `workspace:ensure-github` from each issue workspace. That hook makes the
 workspace a checkout of `GITHUB_REPOSITORY` before Codex starts, then future
 attempts reuse the same checkout. The workflow prompt includes the GitHub issue
-body, so the issue body should contain the concrete task for the worker. The
-service polls with `gh issue list`,
+body, so the issue body should contain the concrete task for the worker. One
+worker owns the task from issue through a deterministic branch and pull request,
+fixes required checks in place, enables squash auto-merge, and finishes only
+after the pull request is merged and the linked issue is closed. The service
+polls with `gh issue list`,
 refreshes running claims with `gh issue view`, comments through
 `gh issue comment`, and maps completed states to `gh issue close` or active
 states to `gh issue reopen`. When `assignee: me` is configured, Symphony
@@ -315,10 +316,12 @@ resolves the current GitHub login through `gh api user` and only dispatches
 matching open issues. GitHub Actions are optional: they are useful with a
 self-hosted runner or CI wrapper, but the local daemon already knows how to pull
 eligible issues automatically through `gh`. The checked-in GitHub workflow sets
-`codex.approval_policy: never` and `codex.turn_sandbox_policy.type:
-dangerFullAccess` so a bounded local or Actions worker can run `gh issue
-comment` and `gh issue close` without waiting for an interactive approval prompt
-or Windows command-sandbox process creation.
+`codex.approval_policy: never` so the worker stays non-interactive. It omits
+`codex.turn_sandbox_policy`, which selects the safe default: a per-turn
+`workspaceWrite` policy whose only writable root is the issue workspace. The
+repository must have required checks configured and
+allow the authenticated `gh` account to push, manage pull requests, and enable
+auto-merge; the worker never bypasses protection with an admin merge.
 The repository also includes `.github/workflows/symphony-github-issues.yml` as a
 manual Actions entrypoint. Its default `check-only` mode runs the read-only
 GitHub workflow check; `run-worker` starts the polling worker for a bounded time

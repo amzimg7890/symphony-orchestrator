@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import { parseSymphonyCliArgs, symphonyCliUsage } from './cliArgs'
+import { loadDotEnvFile } from './dotenv'
 import { startSymphonyHttpServer, type SymphonyHttpServer } from './httpServer'
 import { defaultWorkflowPath, getSymphonyService } from './service'
 import type { SymphonyStartOptions } from './orchestrator'
@@ -100,7 +100,7 @@ export function createRuntimeSymphonyCliDeps(): SymphonyCliDeps {
   return {
     defaultWorkflowPath,
     fileRegular,
-    loadDotEnv,
+    loadDotEnv: loadDotEnvFile,
     start: (workflowPath, options) => service.start(workflowPath, options),
     stop: () => service.stop(),
     startHttpServer: (port, host) => startSymphonyHttpServer({ port, host, service }),
@@ -115,32 +115,4 @@ async function fileRegular(filePath: string): Promise<boolean> {
   } catch {
     return false
   }
-}
-
-async function loadDotEnv(filePath: string): Promise<void> {
-  if (!existsSync(filePath)) {
-    return
-  }
-
-  const content = await readFile(filePath, 'utf8')
-  for (const line of content.split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/)
-    if (!match) {
-      continue
-    }
-
-    const [, key, rawValue] = match
-    process.env[key] ??= unquoteDotEnvValue(rawValue)
-  }
-}
-
-function unquoteDotEnvValue(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
 }

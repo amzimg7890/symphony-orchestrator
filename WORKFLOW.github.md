@@ -5,7 +5,7 @@ tracker:
   gh_command: gh
   assignee: $GITHUB_ASSIGNEE
   required_labels:
-    - codex
+    - hermes
   active_states:
     - Open
   terminal_states:
@@ -21,12 +21,11 @@ agent:
   runner: codex
   max_concurrent_agents: 1
   max_turns: 3
+  max_retry_attempts: 3
   max_retry_backoff_ms: 60000
 codex:
   command: codex app-server
   approval_policy: never
-  turn_sandbox_policy:
-    type: dangerFullAccess
   turn_timeout_ms: 3600000
   read_timeout_ms: 60000
   stall_timeout_ms: 300000
@@ -41,24 +40,35 @@ observability:
 demo:
   mock_tracker: false
 ---
-# GitHub Issue
+# Hermes GitHub Task
 
 You are working on {{ issue.identifier }}: {{ issue.title }}.
 
 GitHub URL: {{ issue.url | default: "not available" }}
+Task branch: {{ issue.branch_name }}
 State: {{ issue.state }}
 Labels: {% for label in issue.labels %}{{ label }}{% unless forloop.last %}, {% endunless %}{% endfor %}
 
 Body:
 {{ issue.description | default: "No issue body provided." }}
 
-Use the local GitHub CLI when you need to update the issue:
+Use the local `gh` CLI with `--repo "$GITHUB_REPOSITORY"` for every GitHub operation.
+Use exactly the task branch shown above. One task owns that one deterministic branch and one pull request.
 
-- Add progress or handoff notes with `gh issue comment`.
-- Close the issue with `gh issue close` only after the requested work is complete and verified.
+On every run:
+
+1. Read the issue, comments, repository guidance, current workspace, and `gh pr list --head "{{ issue.branch_name }}" --state all`.
+2. Plan internally, implement the smallest complete change, and run the smallest relevant local checks.
+3. Commit and push the task branch. Reuse its existing pull request; create one with `Closes #{{ issue.id }}` only when none exists.
+4. Fix required check failures and review feedback in this same worker.
+5. Enable squash auto-merge with `gh pr merge --auto --squash`. Never use an admin override.
+6. Finish only after the pull request is merged and the linked issue is closed as completed. Leave one concise evidence comment with the PR and checks.
+
+If one human decision, permission, or task split is required, write exactly one comment headed
+`## Hermes Question`, remove the `hermes` label, and stop. Do not emit stage, status, next, or artifacts handoff fields.
 
 {% if attempt %}
-This is attempt {{ attempt }}. Inspect the workspace and continue from the existing state.
+This is attempt {{ attempt }}. Continue the same branch and pull request from the existing workspace state.
 {% else %}
-This is the first Symphony run for this issue. Read repository guidance, make the change, verify it, and hand off with proof of work.
+This is the first Symphony run for this task.
 {% endif %}
