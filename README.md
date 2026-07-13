@@ -375,3 +375,7 @@ This project is a TypeScript/TanStack Start reimplementation of
 [OpenAI Symphony](https://github.com/openai/symphony), which is licensed under
 the Apache License, Version 2.0. See `LICENSE` and `NOTICE` for license terms
 and upstream attribution.
+
+## Hermes acceptance
+
+Downstream worker pipeline verified.
