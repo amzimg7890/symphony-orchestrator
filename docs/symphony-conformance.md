@@ -227,7 +227,18 @@ implementation.
   `last_token_usage` values for dashboard/API totals.
 - Default Codex execution posture mirrors the upstream reference safety intent:
   object-form `reject` approval checks, `workspace-write` thread sandboxing,
-  and per-turn `workspaceWrite` rooted at the issue workspace.
+  and per-turn `workspaceWrite` limited to the current issue checkout's source
+  tree plus that checkout's own `.git` metadata path. The explicit `.git` scope
+  enables deterministic branch and commit operations; parent, global, and other
+  workspace roots remain unwritable.
+- On Windows hosts, the supported live Hermes runtime places Router and Worker
+  in one WSL2 distro with Linux Node.js/npm, Codex, and `gh`, and keeps the clone
+  and task workspaces on the WSL Linux filesystem rather than `/mnt/c`. Native
+  Windows Worker launch is unsupported after an observed `CreateProcessAsUserW`
+  error 1312 before command execution. The `.git` writable scope does not fix
+  process launch. Co-locating both processes also lets them share WSL
+  `~/.hermes/.env`; a native Windows Router requires a separate Windows env and
+  is not the recommended layout.
 - Codex config validation mirrors reference edge cases for the startup command
   and policy fields: empty `codex.command` is invalid, whitespace-only commands
   are preserved, `codex.approval_policy` accepts strings or objects, and
@@ -666,8 +677,9 @@ implementation.
   - includes the GitHub issue body so local-gh workers receive the actual task
     instructions instead of only the issue title and labels
   - sets `codex.approval_policy: never`; the runner emits a protocol-complete
-    `workspaceWrite` turn policy rooted only at the current task workspace,
-    with network access for Git and `gh`
+    `workspaceWrite` turn policy writable only at the current task checkout's
+    source tree and its own `.git` metadata path, with network access for Git
+    and `gh`; parent, global, and other workspace roots are not added
 - GitHub workspace preparation tests:
   - parse repository, workspace, and GitHub command defaults from environment
   - clone into empty workspaces through a fake `gh repo clone`

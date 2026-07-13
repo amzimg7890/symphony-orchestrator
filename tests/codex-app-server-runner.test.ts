@@ -157,7 +157,7 @@ describe('Codex app-server runner adapter', () => {
       input: [{ type: 'text', text: 'Prompt' }],
       sandboxPolicy: {
         type: 'workspaceWrite',
-        writableRoots: [workspace.path],
+        writableRoots: [workspace.path, path.join(workspace.path, '.git')],
       },
       responsesapiClientMetadata: {
         service: 'symphony',
@@ -213,7 +213,7 @@ describe('Codex app-server runner adapter', () => {
       },
       sandboxPolicy: {
         type: 'workspaceWrite',
-        writableRoots: [workspace.path],
+        writableRoots: [workspace.path, path.join(workspace.path, '.git')],
         networkAccess: true,
         excludeTmpdirEnvVar: true,
         excludeSlashTmp: true,
@@ -249,7 +249,37 @@ describe('Codex app-server runner adapter', () => {
 
     expect(buildTurnStartParams(config, workspace, 'thread-safe', 'Prompt').sandboxPolicy).toEqual({
       type: 'workspaceWrite',
-      writableRoots: [workspace.path],
+      writableRoots: [workspace.path, path.join(workspace.path, '.git')],
+      networkAccess: true,
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
+    })
+  })
+
+  it.each([
+    ['/srv/symphony/GH-2', '/srv/symphony/GH-2/.git'],
+    ['C:\\symphony_workspaces\\GH-2', 'C:\\symphony_workspaces\\GH-2\\.git'],
+    ['C:/symphony_workspaces/GH-2', 'C:\\symphony_workspaces\\GH-2\\.git'],
+    ['\\\\server\\share\\GH-2', '\\\\server\\share\\GH-2\\.git'],
+    ['//server/share/GH-2', '\\\\server\\share\\GH-2\\.git'],
+  ])('keeps the task git metadata root in the workspace path syntax: %s', (workspacePath, gitPath) => {
+    const config = resolveDemoConfig([
+      'agent:',
+      '  runner: codex',
+      'codex:',
+      '  command: codex app-server',
+      'demo:',
+      '  mock_tracker: true',
+    ])
+    const workspace: Workspace = {
+      path: workspacePath,
+      workspace_key: 'GH-2',
+      created_now: false,
+    }
+
+    expect(buildTurnStartParams(config, workspace, 'thread-path', 'Prompt').sandboxPolicy).toEqual({
+      type: 'workspaceWrite',
+      writableRoots: [workspacePath, gitPath],
       networkAccess: true,
       excludeTmpdirEnvVar: true,
       excludeSlashTmp: true,

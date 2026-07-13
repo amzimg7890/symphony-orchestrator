@@ -93,6 +93,10 @@ describe('Hermes router helpers', () => {
       '<!-- hermes:not-json -->',
       '<!-- hermes:{"source":"slack","channel_id":"c","thread_id":"t","message_id":"m","actor_id":"a"} -->',
       '<!-- hermes:{"source":"discord","channel_id":"","thread_id":"t","message_id":"m","actor_id":"a"} -->',
+      '<!-- hermes:{"source":"discord","channel_id":" ","thread_id":"t","message_id":"m","actor_id":"a"} -->',
+      '<!-- hermes:{"source":"discord","channel_id":"c","thread_id":"","message_id":"m","actor_id":"a"} -->',
+      '<!-- hermes:{"source":"discord","channel_id":"c","thread_id":"t","message_id":" ","actor_id":"a"} -->',
+      '<!-- hermes:{"source":"discord","channel_id":"c","thread_id":"t","message_id":"m","actor_id":"\t"} -->',
       '<!-- hermes:{"source":"discord","channel_id":"c","thread_id":"t","message_id":"m"} -->',
     ]) {
       expect(parseHermesMarker(body), String(body)).toBeNull()

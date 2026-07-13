@@ -126,14 +126,25 @@ describe('GitHub tracker adapter', () => {
     process.env.DISCORD_OWNER_USERS = 'owner-1'
     const config = resolveConfig([])
     config.tracker.required_labels = ['hermes']
-    const marker = (actorId: string) =>
-      `<!-- hermes:{"source":"discord","channel_id":"channel-1","thread_id":"channel-1","message_id":"message-1","actor_id":"${actorId}"} -->`
+    const marker = (overrides: Record<string, unknown> = {}) => `<!-- hermes:${JSON.stringify({
+      source: 'discord',
+      channel_id: 'channel-1',
+      thread_id: 'channel-1',
+      message_id: 'message-1',
+      actor_id: 'actor-1',
+      ...overrides,
+    })} -->`
     const tracker = new GithubTracker(async () => ({
       stdout: JSON.stringify([
-        githubIssue({ number: 1, body: marker('actor-1'), labels: ['hermes'] }),
-        githubIssue({ number: 2, body: marker('owner-1'), labels: ['hermes'] }),
-        githubIssue({ number: 3, body: marker('unknown'), labels: ['hermes'] }),
+        githubIssue({ number: 1, body: marker(), labels: ['hermes'] }),
+        githubIssue({ number: 2, body: marker({ actor_id: 'owner-1' }), labels: ['hermes'] }),
+        githubIssue({ number: 3, body: marker({ actor_id: 'unknown' }), labels: ['hermes'] }),
         githubIssue({ number: 4, body: 'manual issue', labels: ['hermes'] }),
+        githubIssue({ number: 5, body: marker({ thread_id: undefined }), labels: ['hermes'] }),
+        githubIssue({ number: 6, body: marker({ channel_id: '' }), labels: ['hermes'] }),
+        githubIssue({ number: 7, body: marker({ thread_id: '  ' }), labels: ['hermes'] }),
+        githubIssue({ number: 8, body: marker({ message_id: '\t' }), labels: ['hermes'] }),
+        githubIssue({ number: 9, body: marker({ actor_id: '\n' }), labels: ['hermes'] }),
       ]),
       stderr: '',
     }))

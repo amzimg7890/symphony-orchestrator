@@ -318,7 +318,10 @@ self-hosted runner or CI wrapper, but the local daemon already knows how to pull
 eligible issues automatically through `gh`. The checked-in GitHub workflow sets
 `codex.approval_policy: never` so the worker stays non-interactive. It omits
 `codex.turn_sandbox_policy`, which selects the safe default: a per-turn
-`workspaceWrite` policy whose only writable root is the issue workspace. The
+`workspaceWrite` policy whose only writable scopes are the current issue
+checkout's source tree and that checkout's own `.git` metadata path. The
+explicit `.git` scope enables deterministic branch and commit operations; no
+parent, global, or other workspace root is writable. The
 repository must have required checks configured and
 allow the authenticated `gh` account to push, manage pull requests, and enable
 auto-merge; the worker never bypasses protection with an admin merge.
@@ -327,6 +330,16 @@ manual Actions entrypoint. Its default `check-only` mode runs the read-only
 GitHub workflow check; `run-worker` starts the polling worker for a bounded time
 window with `--run-for-ms` and requires `codex app-server` to be installed on
 the runner.
+
+On Windows, the supported live Hermes layout runs both Router and Worker inside
+one WSL2 distro, with Linux Node.js/npm, Codex, and `gh` installed and logged in
+there. Keep the Symphony clone and task workspaces on the WSL Linux filesystem
+(for example under `~/`), not `/mnt/c`. A native Windows Worker is unsupported:
+a live run observed `CreateProcessAsUserW` error 1312 before any worker command
+executed. Adding the checkout's `.git` writable scope enables Git operations
+after launch and does not fix that process-launch failure. Running both
+processes in one distro lets them share WSL `~/.hermes/.env`; a native Windows
+Router instead needs a separate Windows-side env and is not recommended.
 
 A real workflow can use the cleanup helper from `before_remove` when workspaces
 are Git checkouts with GitHub CLI available:
@@ -338,7 +351,7 @@ hooks:
 
 To run against real Linear and Codex, set `demo.mock_tracker: false`, provide `tracker.api_key: $LINEAR_API_KEY`, set `tracker.project_slug: $LINEAR_PROJECT_SLUG`, and set `agent.runner: codex` or `SYMPHONY_RUNNER=codex`. Add `tracker.assignee: me` or `tracker.assignee: $LINEAR_ASSIGNEE` when this worker should only dispatch issues assigned to one Linear user. The Codex runner launches `codex.command` as a host shell command over JSONL stdio, performs the app-server handshake, starts one thread per worker session, runs up to `agent.max_turns` turns on that thread, streams token/session and dynamic-tool outcome events back into Symphony, and exposes a `linear_graphql` dynamic tool using the configured Linear credentials.
 
-When Codex settings are omitted, the runner uses the reference-safe posture: `codex.approval_policy` defaults to `{"reject":{"sandbox_approval":true,"rules":true,"mcp_elicitations":true}}`; `thread_sandbox: workspace-write`; and a per-turn `workspaceWrite` sandbox policy rooted at the issue workspace. You can still override `codex.approval_policy`, `codex.approvals_reviewer`, `codex.thread_sandbox`, or `codex.turn_sandbox_policy` explicitly in `WORKFLOW.md`. Config validation follows the upstream edge cases for `codex.command`: an empty string is invalid, while a whitespace-only command is preserved for parity with the reference parser. `codex.approval_policy` accepts a string or object, `codex.thread_sandbox` accepts a string, explicit `codex.turn_sandbox_policy` accepts an object, and invalid scalar policy values fail during config resolution. Approval requests are auto-approved only when `codex.approval_policy: never`; tool input prompts receive a fixed non-interactive answer when possible.
+When Codex settings are omitted, the runner uses the reference-safe posture: `codex.approval_policy` defaults to `{"reject":{"sandbox_approval":true,"rules":true,"mcp_elicitations":true}}`; `thread_sandbox: workspace-write`; and a per-turn `workspaceWrite` sandbox policy limited to the issue checkout's source tree and its own `.git` metadata path. You can still override `codex.approval_policy`, `codex.approvals_reviewer`, `codex.thread_sandbox`, or `codex.turn_sandbox_policy` explicitly in `WORKFLOW.md`. Config validation follows the upstream edge cases for `codex.command`: an empty string is invalid, while a whitespace-only command is preserved for parity with the reference parser. `codex.approval_policy` accepts a string or object, `codex.thread_sandbox` accepts a string, explicit `codex.turn_sandbox_policy` accepts an object, and invalid scalar policy values fail during config resolution. Approval requests are auto-approved only when `codex.approval_policy: never`; tool input prompts receive a fixed non-interactive answer when possible.
 
 The optional SSH worker extension is implemented for the local TanStack service:
 `worker.ssh_hosts` and `worker.max_concurrent_agents_per_host` are parsed,

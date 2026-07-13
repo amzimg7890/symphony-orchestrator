@@ -46,6 +46,19 @@ gh auth login
 `gh` 账号需要能读取和更新 issues、推送 branch、管理 pull request、读取 checks
 并启用 auto-merge。仓库需要配置 required checks，且不能要求人工 approval。
 
+### Windows Live Hermes Runtime
+
+在 Windows 主机上运行实时 Hermes 链路时，Worker 必须位于 WSL2 distro。请在该 distro
+内安装 Linux 版 Node.js/npm、Codex 和 `gh` 并完成登录；Symphony clone 与
+`symphony_workspaces` 都放在 WSL Linux 文件系统（例如 `~/`），不要放在 `/mnt/c`。
+
+原生 Windows Worker 不受支持：实测它在执行任何 worker 命令之前就因
+`CreateProcessAsUserW` error 1312 失败。为当前 checkout 显式开放 `.git` 写入只保证进程
+启动后的 branch/commit，不会修复这个启动错误。推荐 Router 也在同一 WSL distro 内
+运行，让两个进程共享 WSL 的 `~/.hermes/.env`；如果 Router 保留为原生 Windows 进程，
+必须另备 Windows 侧 Hermes env，这不是推荐方式。下文的 PowerShell 命令仍可用于只读
+检查或非 live 的本地开发；实时 Router/Worker 命令应在上述 WSL 环境中运行。
+
 ## Environment
 
 复制 `.env.example` 为 `.env`，至少设置这几项：
@@ -117,8 +130,10 @@ codex:
 
 `approval_policy: never` 让 worker 无需交互确认。省略
 `codex.turn_sandbox_policy` 会使用安全默认值：runner 生成 `workspaceWrite` 策略，
-并把文件写入限制在当前 issue workspace，同时允许 worker 使用现有 `gh auth`
-完成 GitHub 操作。不要把该字段写成字符串标量 `workspace-write`；显式配置时它只接受对象。
+并把写入限制在当前 issue checkout 的源码树及其自己的 `.git` 元数据路径，同时允许
+worker 使用现有 `gh auth` 完成 GitHub 操作。显式 `.git` scope 用于确定性的 branch 和
+commit；parent、global 和其他 workspace root 都不可写。不要把该字段写成字符串标量
+`workspace-write`；显式配置时它只接受对象。
 
 只在你信任当前仓库、当前 workflow 和 issue 来源时运行这个配置。
 
@@ -317,8 +332,9 @@ codex:
   approval_policy: never
 ```
 
-这里省略 `codex.turn_sandbox_policy`，因此使用只允许写当前 issue workspace 的
-`workspaceWrite` 默认策略。
+这里省略 `codex.turn_sandbox_policy`，因此使用只允许写当前 issue checkout 源码树及其
+自己的 `.git` 元数据路径的 `workspaceWrite` 默认策略，不开放 parent、global 或其他
+workspace root。
 
 还要确认当前 `gh auth` 能推送 branch、管理 PR、读取 checks 并启用 auto-merge。
 
