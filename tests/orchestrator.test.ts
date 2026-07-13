@@ -59,12 +59,14 @@ describe('orchestrator blocked handoffs', () => {
     const orchestrator = new SymphonyOrchestrator(blockingRunner)
     try {
       await orchestrator.start(workflowPath)
-      const snapshot = await waitForBlocked(orchestrator)
+      await waitForBlocked(orchestrator)
+      await waitFor(() => orchestrator.snapshot().counts.claimed === 0)
+      const snapshot = orchestrator.snapshot()
       const blocked = snapshot.blocked[0]
       const detail = orchestrator.issueDetail(blocked.issue_identifier)
 
       expect(snapshot.counts.blocked).toBeGreaterThan(0)
-      expect(snapshot.counts.claimed).toBeGreaterThanOrEqual(snapshot.counts.blocked)
+      expect(snapshot.counts.claimed).toBe(0)
       expect(snapshot.counts.retrying).toBe(0)
       expect(blocked.reason).toBe('approval needed')
       expect(blocked.error).toBe('approval needed')
@@ -176,7 +178,9 @@ describe('orchestrator blocked handoffs', () => {
     const orchestrator = new SymphonyOrchestrator(runner)
     try {
       await orchestrator.start(workflowPath)
-      const snapshot = await waitForBlocked(orchestrator)
+      await waitForBlocked(orchestrator)
+      await waitFor(() => orchestrator.snapshot().counts.claimed === 0)
+      const snapshot = orchestrator.snapshot()
 
       expect(snapshot.counts.running).toBe(0)
       expect(snapshot.counts.blocked).toBe(1)
@@ -190,6 +194,13 @@ describe('orchestrator blocked handoffs', () => {
   it('treats turn input-required events as blocked handoffs', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-turn-input-required-'))
     const workflowPath = path.join(dir, 'WORKFLOW.md')
+    const tracker = new PausingIssueTracker([
+      issueFixture({
+        id: 'input-required-1',
+        identifier: 'INPUT-1',
+        label: 'cleanup',
+      }),
+    ])
     const runner: AgentRunner = {
       async run(input) {
         input.emit({
@@ -213,10 +224,12 @@ describe('orchestrator blocked handoffs', () => {
       'utf8',
     )
 
-    const orchestrator = new SymphonyOrchestrator(runner)
+    const orchestrator = new SymphonyOrchestrator(runner, () => tracker)
     try {
       await orchestrator.start(workflowPath)
-      const snapshot = await waitForBlocked(orchestrator)
+      await waitForBlocked(orchestrator)
+      await waitFor(() => orchestrator.snapshot().counts.claimed === 0)
+      const snapshot = orchestrator.snapshot()
 
       expect(snapshot.counts.running).toBe(0)
       expect(snapshot.counts.blocked).toBe(1)
@@ -224,6 +237,13 @@ describe('orchestrator blocked handoffs', () => {
         last_event: 'turn_input_required',
         reason: 'codex turn requires operator input',
       })
+      expect(tracker.questionsFor('input-required-1')).toEqual([
+        expect.stringMatching(/^## Hermes Question\n\n/),
+      ])
+      expect(tracker.questionsFor('input-required-1')[0]).toContain(
+        'codex turn requires operator input',
+      )
+      expect((await tracker.fetchIssueStatesByIds(['input-required-1']))[0]?.labels).not.toContain('cleanup')
       expect(snapshot.recent_events).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -682,6 +702,69 @@ describe('orchestrator workflow reload', () => {
 })
 
 describe('orchestrator candidate selection', () => {
+  it('dispatches GitHub-shaped null-priority candidates in created-at FIFO order', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-github-fifo-'))
+    const workflowPath = path.join(dir, 'WORKFLOW.md')
+    const tracker = new MutableIssueTracker([
+      issueFixture({
+        id: '103',
+        identifier: 'GH-103',
+        label: 'github-fifo',
+        priority: null,
+        createdAt: '2026-01-03T00:00:00.000Z',
+      }),
+      issueFixture({
+        id: '101',
+        identifier: 'GH-101',
+        label: 'github-fifo',
+        priority: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      }),
+      issueFixture({
+        id: '102',
+        identifier: 'GH-102',
+        label: 'github-fifo',
+        priority: null,
+        createdAt: '2026-01-02T00:00:00.000Z',
+      }),
+    ])
+    const runner: AgentRunner = {
+      async run(input) {
+        await new Promise<void>((resolve) => {
+          input.signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+      },
+    }
+
+    await writeFile(
+      workflowPath,
+      workflowFixture({
+        label: 'github-fifo',
+        maxConcurrentAgents: 3,
+        prompt: 'Dispatch {{ issue.identifier }}.',
+      }),
+      'utf8',
+    )
+
+    const orchestrator = new SymphonyOrchestrator(runner, () => tracker)
+    try {
+      await orchestrator.start(workflowPath)
+      await waitFor(() => orchestrator.snapshot().counts.running === 3)
+
+      const dispatchOrder = orchestrator
+        .snapshot()
+        .recent_events
+        .filter((event) => event.event === 'dispatch_started')
+        .reverse()
+        .map((event) => event.issue_identifier)
+
+      expect(dispatchOrder).toEqual(['GH-101', 'GH-102', 'GH-103'])
+    } finally {
+      await orchestrator.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('dispatches candidates by priority, creation time, and identifier tie-breaks', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-dispatch-order-'))
     const workflowPath = path.join(dir, 'WORKFLOW.md')
@@ -1557,7 +1640,7 @@ describe('orchestrator multi-turn sessions', () => {
         },
         attempts: {
           restart_count: 0,
-          current_retry_attempt: 1,
+          current_retry_attempt: 0,
         },
         retry: {
           last_attempt_status: 'Succeeded',
@@ -1638,6 +1721,77 @@ describe('orchestrator multi-turn sessions', () => {
 })
 
 describe('orchestrator run attempt lifecycle', () => {
+  it('pauses after the configured worker retry budget with one evidence question', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-retry-budget-'))
+    const workflowPath = path.join(dir, 'WORKFLOW.md')
+    const workspacePath = path.join(dir, 'workspaces', 'BUDGET-1')
+    const tracker = new PausingIssueTracker([
+      issueFixture({
+        id: 'retry-budget-1',
+        identifier: 'BUDGET-1',
+        label: 'hermes',
+      }),
+    ])
+    let runs = 0
+    const runner: AgentRunner = {
+      async run() {
+        runs += 1
+        throw new Error('upstream service remained unavailable')
+      },
+    }
+
+    await writeFile(
+      workflowPath,
+      workflowFixture({
+        label: 'hermes',
+        maxConcurrentAgents: 1,
+        maxRetryAttempts: 2,
+        maxRetryBackoffMs: 10,
+        prompt: 'Retry {{ issue.identifier }}.',
+      }),
+      'utf8',
+    )
+
+    const orchestrator = new SymphonyOrchestrator(runner, () => tracker)
+    try {
+      await orchestrator.start(workflowPath)
+      await waitFor(() => tracker.questionsFor('retry-budget-1').length === 1)
+      await waitFor(() => orchestrator.snapshot().counts.claimed === 0)
+
+      const [pausedIssue] = await tracker.fetchIssueStatesByIds(['retry-budget-1'])
+      const question = tracker.questionsFor('retry-budget-1')[0]
+      expect(runs).toBe(3)
+      expect(question).toMatch(/^## Hermes Question\n\n/)
+      expect(question).toContain('exhausted its retry budget (2 retry attempts)')
+      expect(question).toContain('upstream service remained unavailable')
+      expect(pausedIssue?.labels).not.toContain('hermes')
+      expect(orchestrator.snapshot()).toMatchObject({
+        counts: {
+          retrying: 0,
+          blocked: 1,
+          claimed: 0,
+        },
+      })
+      expect(orchestrator.snapshot().recent_events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            event: 'retry_budget_exhausted',
+            issue_identifier: 'BUDGET-1',
+            message: expect.stringContaining('upstream service remained unavailable'),
+          }),
+          expect.objectContaining({
+            event: 'issue_paused',
+            issue_identifier: 'BUDGET-1',
+          }),
+        ]),
+      )
+      await expect(stat(workspacePath)).resolves.toBeDefined()
+    } finally {
+      await orchestrator.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('queues a typed retry when workflow prompt rendering fails before runner launch', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-template-render-failure-'))
     const workflowPath = path.join(dir, 'WORKFLOW.md')
@@ -2125,14 +2279,14 @@ describe('orchestrator retry detail', () => {
         }),
         'utf8',
       )
-      await waitFor(() => orchestrator.issueDetail('RS-2')?.retry?.attempt === 2)
+      await waitFor(() => orchestrator.issueDetail('RS-2')?.retry?.error === 'no available orchestrator slots')
 
       expect(runCounts.get('RS-2')).toBe(1)
       expect(orchestrator.issueDetail('RS-2')).toMatchObject({
         issue_identifier: 'RS-2',
         status: 'retrying',
         retry: {
-          attempt: 2,
+          attempt: 1,
           error: 'no available orchestrator slots',
           last_attempt_status: 'Failed',
         },
@@ -2366,6 +2520,7 @@ function workflowFixture(args: {
   maxConcurrentAgentsByState?: Record<string, number>
   maxTurns?: number
   pollIntervalMs?: number
+  maxRetryAttempts?: number
   maxRetryBackoffMs?: number
   activeStates?: Array<string>
   workerHosts?: Array<string>
@@ -2422,6 +2577,9 @@ function workflowFixture(args: {
         ]
       : []),
     `  max_turns: ${args.maxTurns ?? 1}`,
+    ...(args.maxRetryAttempts === undefined
+      ? []
+      : [`  max_retry_attempts: ${args.maxRetryAttempts}`]),
     ...(args.maxRetryBackoffMs === undefined
       ? []
       : [`  max_retry_backoff_ms: ${args.maxRetryBackoffMs}`]),
@@ -2555,6 +2713,30 @@ class MutableIssueTracker implements IssueTracker {
 
   private allIssues(): Array<Issue> {
     return Array.from(this.issues.values())
+  }
+}
+
+class PausingIssueTracker extends MutableIssueTracker {
+  private readonly questions = new Map<string, Array<string>>()
+
+  async pauseIssue(issueId: string, question: string, config: EffectiveConfig): Promise<void> {
+    const existing = this.questions.get(issueId) ?? []
+    if (!existing.includes(question)) {
+      this.questions.set(issueId, [...existing, question])
+    }
+    const [issue] = await this.fetchIssueStatesByIds([issueId])
+    if (!issue) {
+      return
+    }
+    const required = new Set(config.tracker.required_labels.map((label) => label.toLowerCase()))
+    this.setLabels(
+      issueId,
+      issue.labels.filter((label) => !required.has(label.toLowerCase())),
+    )
+  }
+
+  questionsFor(issueId: string): Array<string> {
+    return [...(this.questions.get(issueId) ?? [])]
   }
 }
 

@@ -1,20 +1,19 @@
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
+import { loadDotEnvFile } from '../src/server/symphony/dotenv'
 import { toErrorPayload } from '../src/server/symphony/errors'
-import { GithubTracker, githubCommandParts } from '../src/server/symphony/githubTracker'
-import type { EffectiveConfig } from '../src/server/symphony/types'
+import {
+  hermesGithubWorkflowErrors,
+  inspectGithubRepositoryPreflight,
+} from '../src/server/symphony/githubPreflight'
+import { GithubTracker } from '../src/server/symphony/githubTracker'
 import { loadWorkflow } from '../src/server/symphony/workflow'
 import { resolveWorkflowConfig } from '../src/server/symphony/config'
 
-type GithubCheckError = { code: string; message: string }
-
-const execFileAsync = promisify(execFile)
 const root = process.cwd()
 const args = parseArgs(process.argv.slice(2))
-await loadDotEnv(args.envFile)
+await loadDotEnvFile(args.envFile)
+await loadDotEnvFile(path.join(os.homedir(), '.hermes', '.env'), { override: true })
 
 const workflowPath = path.resolve(root, args.workflow)
 const workflow = await loadWorkflow(workflowPath)
@@ -36,7 +35,7 @@ if (!resolved.ok) {
 }
 
 const config = resolved.config
-const githubErrors = githubConfigErrors(config)
+const githubErrors = hermesGithubWorkflowErrors(config)
 if (githubErrors.length > 0) {
   console.error(
     JSON.stringify(
@@ -53,7 +52,25 @@ if (githubErrors.length > 0) {
 }
 
 try {
-  const ghStatus = await inspectGh(config)
+  const ghStatus = await inspectGithubRepositoryPreflight({
+    repository: config.tracker.repository,
+    ghCommand: config.tracker.gh_command,
+    cwd: config.workflow_directory,
+  })
+  if (ghStatus.errors.length > 0) {
+    console.error(
+      JSON.stringify(
+        {
+          ok: false,
+          workflow_path: workflowPath,
+          errors: ghStatus.errors,
+        },
+        null,
+        2,
+      ),
+    )
+    process.exit(1)
+  }
   const tracker = new GithubTracker()
   const activeIssues = await tracker.fetchCandidateIssues(config)
   const terminalIssues = await tracker.fetchIssuesByStates(config.tracker.terminal_states, config)
@@ -110,58 +127,6 @@ try {
   process.exit(1)
 }
 
-function githubConfigErrors(config: EffectiveConfig): Array<GithubCheckError> {
-  const errors: Array<GithubCheckError> = []
-  if (config.tracker.kind !== 'github') {
-    errors.push({ code: 'not_github_tracker', message: 'workflow tracker.kind must be github for GitHub checks' })
-  }
-  if (config.demo.mock_tracker) {
-    errors.push({ code: 'mock_tracker_enabled', message: 'workflow demo.mock_tracker must be false for GitHub checks' })
-  }
-  if (config.agent.runner !== 'codex') {
-    errors.push({ code: 'codex_runner_disabled', message: 'workflow agent.runner must be codex for GitHub checks' })
-  }
-  return errors
-}
-
-async function inspectGh(config: EffectiveConfig): Promise<{
-  auth_ok: boolean
-  repository: string | null
-}> {
-  await runGh(config, ['auth', 'status'])
-  const repository =
-    config.tracker.repository ??
-    await inferRepository(config).catch(() => null)
-  return {
-    auth_ok: true,
-    repository,
-  }
-}
-
-async function inferRepository(config: EffectiveConfig): Promise<string | null> {
-  const result = await runGh(config, ['repo', 'view', '--json', 'nameWithOwner'])
-  const parsed = JSON.parse(result.stdout) as { nameWithOwner?: string }
-  return typeof parsed.nameWithOwner === 'string' && parsed.nameWithOwner.trim()
-    ? parsed.nameWithOwner.trim()
-    : null
-}
-
-async function runGh(
-  config: EffectiveConfig,
-  commandArgs: Array<string>,
-): Promise<{ stdout: string; stderr: string }> {
-  const command = githubCommandParts(config.tracker.gh_command)
-  const result = await execFileAsync(command.executable, [...command.args, ...commandArgs], {
-    cwd: config.workflow_directory,
-    windowsHide: true,
-    maxBuffer: 5 * 1024 * 1024,
-  })
-  return {
-    stdout: String(result.stdout),
-    stderr: String(result.stderr),
-  }
-}
-
 function parseArgs(values: Array<string>): { workflow: string; envFile: string } {
   let workflow = 'WORKFLOW.github.md'
   let envFile = path.join(root, '.env')
@@ -196,32 +161,6 @@ function requireValue(values: Array<string>, index: number, flag: string): strin
     throw new Error(`${flag} requires a value`)
   }
   return value
-}
-
-async function loadDotEnv(dotEnvPath: string): Promise<void> {
-  if (!existsSync(dotEnvPath)) {
-    return
-  }
-  const content = await readFile(dotEnvPath, 'utf8')
-  for (const line of content.split(/\r?\n/)) {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/)
-    if (!match) {
-      continue
-    }
-    const [, key, rawValue] = match
-    process.env[key] ??= unquoteDotEnvValue(rawValue)
-  }
-}
-
-function unquoteDotEnvValue(value: string): string {
-  const trimmed = value.trim()
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
 }
 
 function quoteForDisplay(value: string): string {

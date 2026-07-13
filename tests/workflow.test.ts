@@ -92,6 +92,7 @@ describe('workflow parsing and config resolution', () => {
         refresh_ms: 1000,
         render_interval_ms: 16,
       })
+      expect(result.config.agent.max_retry_attempts).toBe(3)
       expect(result.config.codex.command).toBe('codex app-server')
       expect(result.config.codex.approval_policy).toEqual({
         reject: {
@@ -674,6 +675,54 @@ describe('workflow parsing and config resolution', () => {
         expect.objectContaining({
           code: 'invalid_config',
           message: 'agent.max_concurrent_agents_by_state limits must be positive integers',
+        }),
+      ]),
+    )
+  })
+
+  it('accepts zero retry attempts and rejects invalid retry budgets', () => {
+    const workflow = parseWorkflow(
+      [
+        '---',
+        'tracker:',
+        '  kind: linear',
+        '  api_key: token',
+        '  project_slug: demo',
+        'agent:',
+        '  max_retry_attempts: 0',
+        '---',
+        'Prompt',
+      ].join('\n'),
+      path.resolve('WORKFLOW.md'),
+    )
+    const invalidWorkflow = parseWorkflow(
+      [
+        '---',
+        'tracker:',
+        '  kind: linear',
+        '  api_key: token',
+        '  project_slug: demo',
+        'agent:',
+        '  max_retry_attempts: -1',
+        '---',
+        'Prompt',
+      ].join('\n'),
+      path.resolve('WORKFLOW.md'),
+    )
+
+    const result = resolveWorkflowConfig(workflow, {})
+    const invalidResult = resolveWorkflowConfig(invalidWorkflow, {})
+
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.config.agent.max_retry_attempts).toBe(0)
+    }
+    expect(invalidResult.ok).toBe(false)
+    expect(invalidResult.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'invalid_config',
+          message: 'agent.max_retry_attempts must be a non-negative integer',
         }),
       ]),
     )

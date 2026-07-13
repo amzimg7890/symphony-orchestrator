@@ -79,6 +79,7 @@ export type AgentConfig = {
   runner: 'simulated' | 'codex'
   max_concurrent_agents: number
   max_turns: number
+  max_retry_attempts: number
   max_retry_backoff_ms: number
   max_concurrent_agents_by_state: Record<string, number>
 }
@@ -158,6 +159,7 @@ export type SymphonyErrorCode =
   | 'github_cli_status'
   | 'github_unknown_payload'
   | 'github_unsupported_state'
+  | 'github_preflight_failed'
   | 'workspace_error'
   | 'hook_error'
   | 'agent_error'
@@ -369,4 +371,5 @@ export type IssueTracker = {
   fetchIssueStatesByIds(ids: Array<string>, config: EffectiveConfig): Promise<Array<Issue>>
   createComment(issueId: string, body: string, config: EffectiveConfig): Promise<void>
   updateIssueState(issueId: string, stateName: string, config: EffectiveConfig): Promise<void>
+  pauseIssue?(issueId: string, question: string, config: EffectiveConfig): Promise<void>
 }

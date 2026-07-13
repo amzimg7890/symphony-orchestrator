@@ -665,9 +665,9 @@ implementation.
 - GitHub workflow prompt:
   - includes the GitHub issue body so local-gh workers receive the actual task
     instructions instead of only the issue title and labels
-  - sets `codex.approval_policy: never` and a `dangerFullAccess` turn sandbox
-    so local or Actions workers can complete `gh issue comment`/`gh issue
-    close` handoff steps unattended
+  - sets `codex.approval_policy: never`; the runner emits a protocol-complete
+    `workspaceWrite` turn policy rooted only at the current task workspace,
+    with network access for Git and `gh`
 - GitHub workspace preparation tests:
   - parse repository, workspace, and GitHub command defaults from environment
   - clone into empty workspaces through a fake `gh repo clone`

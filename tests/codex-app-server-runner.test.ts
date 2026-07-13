@@ -214,6 +214,9 @@ describe('Codex app-server runner adapter', () => {
       sandboxPolicy: {
         type: 'workspaceWrite',
         writableRoots: [workspace.path],
+        networkAccess: true,
+        excludeTmpdirEnvVar: true,
+        excludeSlashTmp: true,
       },
     })
     expect(legacyApprovalPolicyFallback(config.codex.approval_policy)).toEqual({
@@ -222,6 +225,34 @@ describe('Codex app-server runner adapter', () => {
         rules: true,
         mcp_elicitations: true,
       },
+    })
+  })
+
+  it('keeps explicit workspace-write policies inside the current task workspace', () => {
+    const config = resolveDemoConfig([
+      'agent:',
+      '  runner: codex',
+      'codex:',
+      '  command: codex app-server',
+      '  turn_sandbox_policy:',
+      '    type: workspaceWrite',
+      '    writableRoots: [C:/escape]',
+      '    networkAccess: false',
+      'demo:',
+      '  mock_tracker: true',
+    ])
+    const workspace: Workspace = {
+      path: path.resolve('workspaces/SYM-SAFE'),
+      workspace_key: 'SYM-SAFE',
+      created_now: false,
+    }
+
+    expect(buildTurnStartParams(config, workspace, 'thread-safe', 'Prompt').sandboxPolicy).toEqual({
+      type: 'workspaceWrite',
+      writableRoots: [workspace.path],
+      networkAccess: true,
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: true,
     })
   })
 

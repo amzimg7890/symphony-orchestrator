@@ -145,6 +145,12 @@ export function resolveWorkflowConfig(
     errors,
   )
   const maxTurns = positiveInteger(agent.max_turns, 20, 'agent.max_turns', errors)
+  const maxRetryAttempts = nonNegativeInteger(
+    agent.max_retry_attempts,
+    3,
+    'agent.max_retry_attempts',
+    errors,
+  )
   const maxRetryBackoff = positiveInteger(
     agent.max_retry_backoff_ms,
     300_000,
@@ -223,6 +229,7 @@ export function resolveWorkflowConfig(
       runner: runner === 'codex' ? 'codex' : 'simulated',
       max_concurrent_agents: maxConcurrentAgents,
       max_turns: maxTurns,
+      max_retry_attempts: maxRetryAttempts,
       max_retry_backoff_ms: maxRetryBackoff,
       max_concurrent_agents_by_state: maxConcurrentAgentsByState,
     },

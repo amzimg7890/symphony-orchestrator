@@ -765,6 +765,10 @@ function normalizeSandboxPolicy(value: unknown, workspace: Workspace): unknown |
   }
 
   if (typeof value === 'object') {
+    const policy = asRecord(value)
+    if (policy.type === 'workspaceWrite') {
+      return workspaceWritePolicy(workspace)
+    }
     return value
   }
 
@@ -781,10 +785,20 @@ function normalizeSandboxPolicy(value: unknown, workspace: Workspace): unknown |
   }
 
   if (value === 'workspace-write' || value === 'workspaceWrite') {
-    return { type: 'workspaceWrite', writableRoots: [workspace.path] }
+    return workspaceWritePolicy(workspace)
   }
 
   return null
+}
+
+function workspaceWritePolicy(workspace: Workspace): Record<string, unknown> {
+  return {
+    type: 'workspaceWrite',
+    writableRoots: [workspace.path],
+    networkAccess: true,
+    excludeTmpdirEnvVar: true,
+    excludeSlashTmp: true,
+  }
 }
 
 function issueClientMetadata(issue: Issue): Record<string, string> {
