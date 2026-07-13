@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import path from 'node:path'
 import readline from 'node:readline'
 import { summarizeCodexNotification } from './codexEventSummary'
 import { executeDynamicToolCall, linearGraphqlToolSpec } from './dynamicTool'
@@ -794,11 +795,16 @@ function normalizeSandboxPolicy(value: unknown, workspace: Workspace): unknown |
 function workspaceWritePolicy(workspace: Workspace): Record<string, unknown> {
   return {
     type: 'workspaceWrite',
-    writableRoots: [workspace.path],
+    writableRoots: [workspace.path, workspaceGitMetadataPath(workspace.path)],
     networkAccess: true,
     excludeTmpdirEnvVar: true,
     excludeSlashTmp: true,
   }
+}
+
+function workspaceGitMetadataPath(workspacePath: string): string {
+  const pathApi = /^[A-Za-z]:[\\/]|^[\\/]{2}/.test(workspacePath) ? path.win32 : path.posix
+  return pathApi.join(workspacePath, '.git')
 }
 
 function issueClientMetadata(issue: Issue): Record<string, string> {

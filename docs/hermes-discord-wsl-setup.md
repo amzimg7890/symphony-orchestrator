@@ -25,6 +25,20 @@ Run one Router and one Symphony process. Do not create stage profiles, stage lab
 - A private Discord channel and bot with permission to read history and send messages.
 - The Discord Message Content intent enabled.
 
+## Windows Runtime
+
+On Windows, run the live Router and Worker inside the same WSL2 distro. Install the Linux builds
+of Node.js/npm, Codex, and `gh` there, and complete both `codex` and `gh` login inside that distro.
+Clone Symphony and keep its task workspaces on the WSL Linux filesystem (for example under `~/`),
+not under `/mnt/c`.
+
+The native Windows Worker is unsupported: a live run observed `CreateProcessAsUserW` error 1312
+before the worker could execute any command. The explicit `.git` writable scope described below
+allows Git operations only after a process starts; it does not repair that Windows launch failure.
+Keeping both processes in one WSL distro also lets them share `~/.hermes/.env`. If the Router is
+kept native on Windows, it needs a separate Windows-side Hermes env file; that split layout is not
+recommended.
+
 ## Environment
 
 Put the dedicated binding and Discord secret in `~/.hermes/.env`; do not commit it:
@@ -39,8 +53,9 @@ DISCORD_OWNER_USERS=<owner_or_admin_id>
 ```
 
 Router and the Hermes worker load the repository `.env` first, then let `~/.hermes/.env` override it.
-This keeps an existing non-Hermes repository configuration intact. Each configured channel binds to
-one repository; Task text cannot override `GITHUB_REPOSITORY`.
+When both run in the recommended WSL layout, they read the same WSL home file. This keeps an existing
+non-Hermes repository configuration intact. Each configured channel binds to one repository; Task
+text cannot override `GITHUB_REPOSITORY`.
 
 ## GitHub
 
@@ -81,7 +96,10 @@ npm run hermes:worker -- ./WORKFLOW.github.md --port 3001
 ```
 
 `WORKFLOW.github.md` uses one worker per repository. Its omitted
-`codex.turn_sandbox_policy` selects the safe per-workspace `workspaceWrite` default.
+`codex.turn_sandbox_policy` selects the safe per-workspace `workspaceWrite` default. The only
+writable scopes are the current task checkout's source tree and that checkout's own `.git` metadata
+path. The explicit `.git` scope enables deterministic branch and commit operations; no parent,
+global, or other workspace root is writable.
 
 ## Smoke Test
 

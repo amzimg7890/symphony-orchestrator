@@ -423,9 +423,10 @@ function authorizedHermesCandidate(issue: Issue, config: EffectiveConfig): boole
     const marker = JSON.parse(raw) as Record<string, unknown>
     if (
       marker.source !== 'discord'
-      || typeof marker.channel_id !== 'string'
-      || typeof marker.message_id !== 'string'
-      || typeof marker.actor_id !== 'string'
+      || !isNonEmptyString(marker.channel_id)
+      || !isNonEmptyString(marker.thread_id)
+      || !isNonEmptyString(marker.message_id)
+      || !isNonEmptyString(marker.actor_id)
     ) {
       return false
     }
@@ -437,6 +438,10 @@ function authorizedHermesCandidate(issue: Issue, config: EffectiveConfig): boole
   } catch {
     return false
   }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
 }
 
 function splitEnvironmentList(value: string | undefined): Array<string> {

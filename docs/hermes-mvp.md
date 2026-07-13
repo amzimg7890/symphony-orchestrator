@@ -109,7 +109,9 @@ admin override。
 
 Codex turn 使用 `workspaceWrite`，不使用 `dangerFullAccess`：
 
-- runner 把当前 Task workspace 动态设为唯一 writable root。
+- runner 只把当前 Task checkout 的源码树及其自己的 `.git` 元数据路径设为 writable roots。
+- 显式允许当前 checkout 的 `.git`，以便确定性地创建 branch 和 commit；不允许 parent、
+  global 或其他 Task workspace root。
 - 允许 `gh`、Git 和构建依赖所需的网络访问。
 - 禁止写宿主机其他目录。
 - GitHub 凭据复用宿主机现有 `gh auth`，不复制进 workspace 或 issue/comment。
@@ -122,8 +124,16 @@ codex:
 ```
 
 省略 `codex.turn_sandbox_policy` 会使用安全默认值：runner 为当前 Task 动态生成
-`workspaceWrite` 策略，并仅把当前 workspace 设为 writable root。Task 文本
-不能扩大 sandbox、writable roots 或凭据范围。
+`workspaceWrite` 策略，仅允许写当前 checkout 的源码树和它自己的 `.git` 元数据路径。
+Task 文本不能扩大 sandbox、writable roots 或凭据范围。
+
+Windows 主机上的 live Hermes Worker 必须在 WSL2 distro 内运行，并在该 distro 内安装
+Linux 版 Node.js/npm、Codex 和 `gh`、完成登录。Symphony clone 和 Task workspaces 放在
+WSL Linux 文件系统（例如 `~/`）中，不放在 `/mnt/c`。原生 Windows Worker 不受支持：
+实测它在执行任何命令前就因 `CreateProcessAsUserW` error 1312 失败。
+上面的 `.git` writable root 只解决进程启动后的 branch/commit 写入，不解决进程启动问题。
+推荐 Router 也在同一 distro 内运行，以便两者共享 WSL 的 `~/.hermes/.env`；若 Router
+保留为原生 Windows 进程，则必须另备 Windows 侧 env，这不是推荐部署方式。
 
 MVP 不建设 per-repo token 或 credential manager。Repository Binding 由 Router、preflight
 和每个显式 `gh --repo` 参数执行；接受宿主机 `gh auth` 凭据本身可能拥有更广 repo 权限
@@ -352,8 +362,9 @@ codex:
   approval_policy: never
 ```
 
-这里有意省略 `codex.turn_sandbox_policy`，使用仅允许写当前 Task workspace 的
-`workspaceWrite` 默认策略；不要写成无效的字符串标量 `workspace-write`。
+这里有意省略 `codex.turn_sandbox_policy`，使用仅允许写当前 Task checkout 源码树及其
+自己的 `.git` 元数据路径的 `workspaceWrite` 默认策略；不要写成无效的字符串标量
+`workspace-write`。
 
 不运行阶段专属 Symphony 进程，不实现 handoff parser 或 label transition engine。
 
