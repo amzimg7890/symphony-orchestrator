@@ -378,4 +378,4 @@ and upstream attribution.
 
 ## Hermes acceptance
 
-Downstream worker pipeline verified.
+Hermes Discord E2E verified.
