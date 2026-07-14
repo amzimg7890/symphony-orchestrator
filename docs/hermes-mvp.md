@@ -1,5 +1,7 @@
 # Hermes/Symphony MVP Workflow
 
+> **Implementation status:** This document describes the currently implemented Codex-only baseline. The first agent-neutral transport slice—Repository Contract → immutable Work Package v1 → Codex Adapter—is implemented; the rest of the architecture accepted in `CONTEXT.md` and `docs/adr/` remains a target.
+
 这份文档定义 Hermes + Symphony + GitHub 的最小任务闭环。目标是让用户提交一次任务，
 系统持续执行到 `Done`，不建设阶段状态机。
 
@@ -14,6 +16,21 @@ user task
   -> GitHub PR and native checks/review/merge
   -> GitHub issue: CLOSED
 ```
+
+## Implemented Agent-Neutral Slice
+
+The current orchestrator now loads the repository-owned `.hermes/repository.yaml`, normalizes and
+digests it, and compiles a new immutable `hermes.work-package/v1` for every worker turn. The Codex
+Adapter receives that package and projects the full task, target, contract, execution metadata, and
+instructions into Codex input. Direct runner callers that only provide the legacy prompt continue to
+work during migration. The first resolved contract is pinned across retries and stored in
+controller-local state under `logging.root`, so a restarted orchestrator using the same workflow and
+state root reuses it. Reconstructing the pin across controllers or failover still belongs to the
+future durable Task Record.
+
+This is deliberately one tracer bullet, not the whole target platform. It does **not** yet implement
+Task Contract revisions, Capability Pack resolution or signatures, Capability Grants/Gateway,
+Worker Reports, Runtime Profiles/conformance, a second Agent Runtime, or a rewritten lifecycle.
 
 ## Platform Scope
 

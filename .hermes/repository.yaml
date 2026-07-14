@@ -1,0 +1,16 @@
+api_version: hermes/v1
+
+context:
+  - CONTEXT.md
+  - docs/hermes-mvp.md
+  - docs/adr/
+
+capabilities: []
+
+verifiers:
+  - id: typecheck
+    run: npm run typecheck
+  - id: tests
+    run: npm test
+
+policies: {}

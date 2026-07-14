@@ -12,7 +12,13 @@ import { MemoryTracker } from './memoryTracker'
 import { MockLinearTracker } from './mockTracker'
 import { broadcastObservabilityUpdate } from './observability'
 import { renderContinuationPrompt, renderIssuePrompt } from './prompt'
+import type { ResolvedRepositoryContractV1 } from './repositoryContract'
+import {
+  loadOrCreateRepositoryContractPin,
+  removeRepositoryContractPin,
+} from './repositoryContractPin'
 import { ConfiguredAgentRunner, openAgentSession, type AgentRunner } from './runner'
+import { createWorkPackageV1 } from './workPackage'
 import {
   createWorkspaceForIssue,
   removeWorkspaceForIssue,
@@ -49,6 +55,10 @@ export type SymphonyStartOptions = {
 
 type RunningEntry = {
   issue: Issue
+  repository_contract: ResolvedRepositoryContractV1 | null
+  repository_contract_ready: Promise<void>
+  resolve_repository_contract_ready: () => void
+  repository_contract_ready_settled: boolean
   worker_abort: AbortController
   workspace_ready: Promise<string | null>
   resolve_workspace_ready: (workspacePath: string | null) => void
@@ -77,6 +87,7 @@ type RunningEntry = {
 
 type RetryEntry = {
   issue: Issue
+  repository_contract: ResolvedRepositoryContractV1 | null
   issue_id: string
   identifier: string
   issue_url: string | null
@@ -220,6 +231,9 @@ export class SymphonyOrchestrator {
       entry.worker_abort.abort()
     }
     await Promise.all(runningEntries.map(([, entry]) => entry.workspace_ready.catch(() => null)))
+    await Promise.all(
+      runningEntries.map(([, entry]) => entry.repository_contract_ready.catch(() => null)),
+    )
 
     for (const [issueId] of runningEntries) {
       if (!this.running.has(issueId)) {
@@ -470,6 +484,7 @@ export class SymphonyOrchestrator {
         terminalIssues.map(async (issue) => {
           const hookError = await removeWorkspaceForIssue(issue.identifier, this.config!)
           this.recordHookFailure('before_remove', hookError, issue.identifier)
+          await this.removeRepositoryContractPinBestEffort(issue, this.config!)
         }),
       )
       this.recordEvent('startup_cleanup_completed', `${terminalIssues.length} terminal workspaces checked`)
@@ -671,6 +686,7 @@ export class SymphonyOrchestrator {
       if (stateInList(issue.state, this.config.tracker.terminal_states)) {
         const hookError = await removeWorkspaceForIssue(issue.identifier, this.config, entry.worker_host)
         this.recordHookFailure('before_remove', hookError, issue.identifier)
+        await this.removeRepositoryContractPinBestEffort(issue, this.config)
         this.blocked.delete(issue.id)
         this.claimed.delete(issue.id)
         this.recordEvent('blocked_released', 'terminal state', issue.identifier)
@@ -731,12 +747,18 @@ export class SymphonyOrchestrator {
     if (cleanupWorkspace) {
       const hookError = await removeWorkspaceForIssue(entry.issue.identifier, this.config, entry.worker_host)
       this.recordHookFailure('before_remove', hookError, entry.issue.identifier)
+      await this.removeRepositoryContractPinBestEffort(entry.issue, this.config)
     }
 
     this.recordEvent('run_terminated', reason, entry.issue.identifier)
   }
 
-  private dispatchIssue(issue: Issue, attempt: number | null, workerHost: string | null): void {
+  private dispatchIssue(
+    issue: Issue,
+    attempt: number | null,
+    workerHost: string | null,
+    repositoryContract: ResolvedRepositoryContractV1 | null = null,
+  ): void {
     if (!this.config || !this.workflow || !this.tracker) {
       return
     }
@@ -746,8 +768,16 @@ export class SymphonyOrchestrator {
     const workspaceReady = new Promise<string | null>((resolve) => {
       resolveWorkspaceReady = resolve
     })
+    let resolveRepositoryContractReady: () => void = () => {}
+    const repositoryContractReady = new Promise<void>((resolve) => {
+      resolveRepositoryContractReady = resolve
+    })
     const entry: RunningEntry = {
       issue,
+      repository_contract: repositoryContract,
+      repository_contract_ready: repositoryContractReady,
+      resolve_repository_contract_ready: resolveRepositoryContractReady,
+      repository_contract_ready_settled: false,
       worker_abort: abortController,
       workspace_ready: workspaceReady,
       resolve_workspace_ready: resolveWorkspaceReady,
@@ -834,6 +864,16 @@ export class SymphonyOrchestrator {
         )
       }
 
+      const repositoryContract =
+        entry.repository_contract ?? await loadOrCreateRepositoryContractPin({
+          config: runConfig,
+          issue: currentIssue,
+          workspace,
+          worker_host: workerHost,
+        })
+      entry.repository_contract = repositoryContract
+      resolveRepositoryContractReady(entry)
+
       entry.status = 'BuildingPrompt'
       let prompt = await renderIssuePrompt(runWorkflow, currentIssue, attempt)
 
@@ -859,12 +899,24 @@ export class SymphonyOrchestrator {
           prompt = renderContinuationPrompt(currentIssue, attempt, turnNumber)
         }
 
+        const workPackage = createWorkPackageV1({
+          issue: currentIssue,
+          workspace,
+          repository: runConfig.tracker.repository,
+          repository_contract: repositoryContract,
+          attempt,
+          turn_number: turnNumber,
+          continuation: turnNumber > 1,
+          instructions: prompt,
+        })
+
         entry.status = 'LaunchingAgentProcess'
         await session.run({
           issue: currentIssue,
           workspace,
           worker_host: workerHost,
           prompt,
+          work_package: workPackage,
           turn_number: turnNumber,
           continuation: turnNumber > 1,
           attempt,
@@ -904,6 +956,7 @@ export class SymphonyOrchestrator {
       entry.status = 'Finishing'
     } finally {
       resolveWorkspaceReady(entry, workspacePath)
+      resolveRepositoryContractReady(entry)
       await session?.close()
       if (workspacePath) {
         const afterRunError = await runHookBestEffort(
@@ -918,6 +971,7 @@ export class SymphonyOrchestrator {
           const beforeRemoveError = await removeWorkspaceForIssue(currentIssue.identifier, runConfig, workerHost)
           this.recordHookFailure('before_remove', beforeRemoveError, currentIssue.identifier)
           this.recordEvent('workspace_removed', 'terminal state after run', currentIssue.identifier)
+          await this.removeRepositoryContractPinBestEffort(currentIssue, runConfig)
         }
       }
     }
@@ -1071,6 +1125,7 @@ export class SymphonyOrchestrator {
           lastAttemptStatus: 'Succeeded',
           workspacePath: entry.workspace_path,
           workerHost: entry.worker_host,
+          repositoryContract: entry.repository_contract,
         })
         this.recordEvent('worker_completed', 'continuation retry scheduled', entry.issue.identifier)
       } else {
@@ -1131,6 +1186,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus,
         workspacePath: entry.workspace_path,
         workerHost: entry.worker_host,
+        repositoryContract: entry.repository_contract,
       })
     }
 
@@ -1146,6 +1202,7 @@ export class SymphonyOrchestrator {
       lastAttemptStatus?: RunAttemptStatus
       workspacePath?: string | null
       workerHost?: string | null
+      repositoryContract?: ResolvedRepositoryContractV1 | null
     } = {},
   ): void {
     if (!this.config || this.status !== 'running') {
@@ -1179,6 +1236,7 @@ export class SymphonyOrchestrator {
       error,
       workspace_path: options.workspacePath ?? existing?.workspace_path ?? null,
       worker_host: options.workerHost ?? null,
+      repository_contract: options.repositoryContract ?? existing?.repository_contract ?? null,
     })
   }
 
@@ -1198,6 +1256,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
+        repositoryContract: retry.repository_contract,
       })
       return
     }
@@ -1213,6 +1272,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
+        repositoryContract: retry.repository_contract,
       })
       return
     }
@@ -1229,6 +1289,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
+        repositoryContract: retry.repository_contract,
       })
       return
     }
@@ -1238,6 +1299,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
+        repositoryContract: retry.repository_contract,
       })
       return
     }
@@ -1248,6 +1310,7 @@ export class SymphonyOrchestrator {
         lastAttemptStatus: retry.last_attempt_status,
         workspacePath: retry.workspace_path,
         workerHost: retry.worker_host,
+        repositoryContract: retry.repository_contract,
       })
       return
     }
@@ -1258,7 +1321,12 @@ export class SymphonyOrchestrator {
       return
     }
 
-    this.dispatchIssue(issue, retry.attempt === 0 ? null : retry.attempt, workerHost)
+    this.dispatchIssue(
+      issue,
+      retry.attempt === 0 ? null : retry.attempt,
+      workerHost,
+      retry.repository_contract,
+    )
   }
 
   private shouldDispatch(issue: Issue, options?: { ignoreClaimed?: boolean }): boolean {
@@ -1565,6 +1633,30 @@ export class SymphonyOrchestrator {
     this.lastError = payload
     this.recordEvent(`${hookName}_hook_failed`, payload.message, issueIdentifier)
   }
+
+  private async removeRepositoryContractPinBestEffort(
+    issue: Issue,
+    config: EffectiveConfig,
+  ): Promise<void> {
+    try {
+      await removeRepositoryContractPin({ config, issue })
+      this.recordEvent(
+        'repository_contract_pin_removed',
+        'terminal workspace cleanup',
+        issue.identifier,
+        { issue },
+      )
+    } catch (error) {
+      const payload = toErrorPayload(error)
+      this.lastError = payload
+      this.recordEvent(
+        'repository_contract_pin_remove_failed',
+        payload.message,
+        issue.identifier,
+        { issue },
+      )
+    }
+  }
 }
 
 function issueSnapshot(issue: Issue | null | undefined): Issue | null {
@@ -1586,6 +1678,15 @@ function resolveWorkspaceReady(entry: RunningEntry, workspacePath: string | null
 
   entry.workspace_ready_settled = true
   entry.resolve_workspace_ready(workspacePath)
+}
+
+function resolveRepositoryContractReady(entry: RunningEntry): void {
+  if (entry.repository_contract_ready_settled) {
+    return
+  }
+
+  entry.repository_contract_ready_settled = true
+  entry.resolve_repository_contract_ready()
 }
 
 function omitUndefined(context: EventContext): ResolvedEventContext {
