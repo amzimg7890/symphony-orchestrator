@@ -236,6 +236,14 @@ npm run cli -- ./WORKFLOW.github.md --port 3001
 http://127.0.0.1:3001/
 ```
 
+## Unattended completion proof
+
+用一个真实任务验证无人值守完成链路时，保留并核对以下权威证据：任务开始时 issue
+处于 open 且带 `hermes` label；整个运行只使用一个确定性的 task branch 和对应的一个
+pull request；required `test` check 通过；该 PR 启用 squash auto-merge 后自动完成合并；
+合并所关联的 issue 随即以 `completed` 原因关闭，并由 worker 留下一条简洁评论，列出
+该 PR 和通过的 check。以上事件连续完成且中途没有人工 handoff，即构成一次完整证明。
+
 ## Workspaces And Logs
 
 GitHub issue workspace 默认在：
