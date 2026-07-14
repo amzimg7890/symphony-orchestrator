@@ -1455,7 +1455,15 @@ describe('orchestrator multi-turn sessions', () => {
   it('uses one runner session and continuation guidance for later turns', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-turns-'))
     const workflowPath = path.join(dir, 'WORKFLOW.md')
-    const turns: Array<{ prompt: string; turnNumber: number; continuation: boolean }> = []
+    const turns: Array<{
+      prompt: string
+      packageInstructions: string
+      packageDigest: string
+      repositoryContractDigest: string
+      repositoryContractSource: string | null
+      turnNumber: number
+      continuation: boolean
+    }> = []
     let sessionsStarted = 0
     let sessionsClosed = 0
     const runner: AgentRunner = {
@@ -1466,8 +1474,15 @@ describe('orchestrator multi-turn sessions', () => {
         sessionsStarted += 1
         return {
           async run(input) {
+            if (!input.work_package) {
+              throw new Error('expected orchestrator to provide Work Package v1')
+            }
             turns.push({
               prompt: input.prompt,
+              packageInstructions: input.work_package.instructions,
+              packageDigest: input.work_package.digest,
+              repositoryContractDigest: input.work_package.repository_contract.digest,
+              repositoryContractSource: input.work_package.repository_contract.source.path,
               turnNumber: input.turn_number,
               continuation: input.continuation,
             })
@@ -1500,6 +1515,20 @@ describe('orchestrator multi-turn sessions', () => {
       }),
       'utf8',
     )
+    const repositoryContractDirectory = path.join(dir, 'workspaces', 'SYM-102', '.hermes')
+    await mkdir(repositoryContractDirectory, { recursive: true })
+    await writeFile(
+      path.join(repositoryContractDirectory, 'repository.yaml'),
+      [
+        'api_version: hermes/v1',
+        'context:',
+        '  - CONTEXT.md',
+        'verifiers:',
+        '  - id: tests',
+        '    run: npm test',
+      ].join('\n'),
+      'utf8',
+    )
 
     const orchestrator = new SymphonyOrchestrator(runner)
     try {
@@ -1510,15 +1539,24 @@ describe('orchestrator multi-turn sessions', () => {
       expect(sessionsClosed).toBe(1)
       expect(turns[0]).toEqual({
         prompt: 'Full prompt for SYM-102.',
+        packageInstructions: 'Full prompt for SYM-102.',
+        packageDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        repositoryContractDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        repositoryContractSource: '.hermes/repository.yaml',
         turnNumber: 1,
         continuation: false,
       })
       expect(turns[1]).toMatchObject({
+        packageDigest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        repositoryContractDigest: turns[0]?.repositoryContractDigest,
+        repositoryContractSource: '.hermes/repository.yaml',
         turnNumber: 2,
         continuation: true,
       })
       expect(turns[1]?.prompt).toContain('Continue working on Linear issue SYM-102')
       expect(turns[1]?.prompt).not.toContain('Full prompt for SYM-102')
+      expect(turns[1]?.packageInstructions).toBe(turns[1]?.prompt)
+      expect(turns[1]?.packageDigest).not.toBe(turns[0]?.packageDigest)
     } finally {
       await orchestrator.stop()
       await rm(dir, { recursive: true, force: true })
@@ -1721,6 +1759,211 @@ describe('orchestrator multi-turn sessions', () => {
 })
 
 describe('orchestrator run attempt lifecycle', () => {
+  it('pins the first repository contract across technical retries', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-contract-retry-'))
+    const workflowPath = path.join(dir, 'WORKFLOW.md')
+    const contractDirectory = path.join(dir, 'workspaces', 'SYM-102', '.hermes')
+    const contractPath = path.join(contractDirectory, 'repository.yaml')
+    const seenContracts: Array<{ digest: string; value: unknown }> = []
+    const runner: AgentRunner = {
+      async run(input) {
+        if (!input.work_package) {
+          throw new Error('expected orchestrator to provide Work Package v1')
+        }
+
+        seenContracts.push({
+          digest: input.work_package.repository_contract.digest,
+          value: structuredClone(input.work_package.repository_contract.value),
+        })
+
+        if (seenContracts.length === 1) {
+          await writeFile(
+            contractPath,
+            [
+              'api_version: hermes/v1',
+              'context:',
+              '  - docs/hermes-mvp.md',
+              'verifiers:',
+              '  - id: typecheck',
+              '    run: npm run typecheck',
+            ].join('\n'),
+            'utf8',
+          )
+          throw new Error('retry after workspace mutation')
+        }
+
+        if (!isMutableMockTracker(input.tracker)) {
+          throw new Error('expected mutable mock tracker')
+        }
+        input.tracker.transitionIssue(input.issue.id, 'Human Review')
+      },
+    }
+
+    await writeFile(
+      workflowPath,
+      workflowFixture({
+        label: 'cleanup',
+        maxConcurrentAgents: 1,
+        maxRetryAttempts: 1,
+        maxRetryBackoffMs: 10,
+        prompt: 'Retry {{ issue.identifier }}.',
+      }),
+      'utf8',
+    )
+    await mkdir(contractDirectory, { recursive: true })
+    await writeFile(
+      contractPath,
+      [
+        'api_version: hermes/v1',
+        'context:',
+        '  - CONTEXT.md',
+        'verifiers:',
+        '  - id: tests',
+        '    run: npm test',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const orchestrator = new SymphonyOrchestrator(runner)
+    try {
+      await orchestrator.start(workflowPath)
+      await waitFor(
+        () => seenContracts.length === 2 && orchestrator.snapshot().counts.completed === 1,
+      )
+
+      expect(seenContracts).toHaveLength(2)
+      expect(seenContracts[1]?.digest).toBe(seenContracts[0]?.digest)
+      expect(seenContracts[0]?.value).toEqual({
+        api_version: 'hermes/v1',
+        context: ['CONTEXT.md'],
+        capabilities: [],
+        verifiers: [{ id: 'tests', run: 'npm test' }],
+        policies: {},
+      })
+      expect(seenContracts[1]?.value).toEqual(seenContracts[0]?.value)
+      await expect(readFile(contractPath, 'utf8')).resolves.toContain('docs/hermes-mvp.md')
+    } finally {
+      await orchestrator.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the first repository contract pinned across orchestrator restarts', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-contract-restart-'))
+    const workflowPath = path.join(dir, 'WORKFLOW.md')
+    const contractDirectory = path.join(dir, 'workspaces', 'SYM-102', '.hermes')
+    const contractPath = path.join(contractDirectory, 'repository.yaml')
+    const seenContracts: Array<{ digest: string; value: unknown }> = []
+    let firstRunnerExited = false
+
+    await writeFile(
+      workflowPath,
+      workflowFixture({
+        label: 'cleanup',
+        maxConcurrentAgents: 1,
+        loggingRoot: './shared-log',
+        prompt: 'Restart {{ issue.identifier }}.',
+      }),
+      'utf8',
+    )
+    await mkdir(contractDirectory, { recursive: true })
+    await writeFile(
+      contractPath,
+      [
+        'api_version: hermes/v1',
+        'context:',
+        '  - CONTEXT.md',
+        'verifiers:',
+        '  - id: tests',
+        '    run: npm test',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const firstRunner: AgentRunner = {
+      async run(input) {
+        if (!input.work_package) {
+          throw new Error('expected orchestrator to provide Work Package v1')
+        }
+
+        seenContracts.push({
+          digest: input.work_package.repository_contract.digest,
+          value: structuredClone(input.work_package.repository_contract.value),
+        })
+        await writeFile(
+          contractPath,
+          [
+            'api_version: hermes/v1',
+            'context:',
+            '  - docs/hermes-mvp.md',
+            'verifiers:',
+            '  - id: typecheck',
+            '    run: npm run typecheck',
+          ].join('\n'),
+          'utf8',
+        )
+        await new Promise<void>((resolve) => {
+          if (input.signal.aborted) {
+            resolve()
+            return
+          }
+          input.signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        firstRunnerExited = true
+      },
+    }
+    const firstOrchestrator = new SymphonyOrchestrator(firstRunner)
+    let secondOrchestrator: SymphonyOrchestrator | null = null
+
+    try {
+      await firstOrchestrator.start(workflowPath)
+      await waitFor(() => seenContracts.length === 1)
+      await firstOrchestrator.stop()
+      await waitFor(() => firstRunnerExited)
+
+      const secondRunner: AgentRunner = {
+        async run(input) {
+          if (!input.work_package) {
+            throw new Error('expected orchestrator to provide Work Package v1')
+          }
+
+          seenContracts.push({
+            digest: input.work_package.repository_contract.digest,
+            value: structuredClone(input.work_package.repository_contract.value),
+          })
+          if (!isMutableMockTracker(input.tracker)) {
+            throw new Error('expected mutable mock tracker')
+          }
+          input.tracker.transitionIssue(input.issue.id, 'Human Review')
+        },
+      }
+      secondOrchestrator = new SymphonyOrchestrator(secondRunner)
+      await secondOrchestrator.start(workflowPath)
+      await waitFor(
+        () => seenContracts.length === 2 && secondOrchestrator?.snapshot().counts.completed === 1,
+      )
+
+      expect(seenContracts).toHaveLength(2)
+      expect(seenContracts[1]?.digest).toBe(seenContracts[0]?.digest)
+      expect(seenContracts[1]?.value).toEqual(seenContracts[0]?.value)
+      expect(seenContracts[1]?.value).toEqual({
+        api_version: 'hermes/v1',
+        context: ['CONTEXT.md'],
+        capabilities: [],
+        verifiers: [{ id: 'tests', run: 'npm test' }],
+        policies: {},
+      })
+      expect(seenContracts[1]?.value).not.toEqual(
+        expect.objectContaining({ context: ['docs/hermes-mvp.md'] }),
+      )
+      await expect(readFile(contractPath, 'utf8')).resolves.toContain('npm run typecheck')
+    } finally {
+      await firstOrchestrator.stop()
+      await secondOrchestrator?.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('pauses after the configured worker retry budget with one evidence question', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'symphony-retry-budget-'))
     const workflowPath = path.join(dir, 'WORKFLOW.md')
@@ -2016,6 +2259,10 @@ describe('orchestrator terminal cleanup', () => {
             event: 'workspace_removed',
             issue_identifier: 'SYM-102',
           }),
+          expect.objectContaining({
+            event: 'repository_contract_pin_removed',
+            issue_identifier: 'SYM-102',
+          }),
         ]),
       )
     } finally {
@@ -2255,7 +2502,7 @@ describe('orchestrator retry detail', () => {
         maxConcurrentAgentsByState: {
           todo: 2,
         },
-        maxRetryBackoffMs: 25,
+        maxRetryBackoffMs: 500,
         prompt: 'Run {{ issue.identifier }}.',
       }),
       'utf8',
@@ -2274,11 +2521,12 @@ describe('orchestrator retry detail', () => {
           maxConcurrentAgentsByState: {
             todo: 1,
           },
-          maxRetryBackoffMs: 25,
+          maxRetryBackoffMs: 500,
           prompt: 'Run {{ issue.identifier }}.',
         }),
         'utf8',
       )
+      await reloadWorkflowForTest(orchestrator)
       await waitFor(() => orchestrator.issueDetail('RS-2')?.retry?.error === 'no available orchestrator slots')
 
       expect(runCounts.get('RS-2')).toBe(1)
@@ -2616,6 +2864,7 @@ async function installFakeSsh(dir: string, remoteWorkspace: string): Promise<() 
     [
       "const remoteWorkspace = process.env.SYMPHONY_FAKE_REMOTE_WORKSPACE",
       'const command = process.argv.at(-1) ?? ""',
+      'if (command.includes("__HERMES_REPOSITORY_CONTRACT_V1__")) process.exit(44)',
       'if (command.includes("__SYMPHONY_WORKSPACE__")) {',
       '  console.log(`__SYMPHONY_WORKSPACE__\\t1\\t${remoteWorkspace}`)',
       '}',

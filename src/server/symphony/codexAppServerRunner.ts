@@ -7,6 +7,7 @@ import { SymphonyError } from './errors'
 import { shellEscape, spawnSsh } from './ssh'
 import type { AgentRunInput, AgentRunner, AgentSession, AgentSessionInput } from './runner'
 import type { AgentRuntimeEvent, EffectiveConfig, Issue, TokenTotals, Workspace } from './types'
+import { runtimeInstructions } from './workPackage'
 
 type JsonRpcId = number | string
 
@@ -173,7 +174,7 @@ class CodexAppServerSession implements AgentSession {
       const turn = await Promise.race([
         this.request(
           'turn/start',
-          buildTurnStartParams(input.config, input.workspace, this.threadId, input.prompt, {
+          buildTurnStartParams(input.config, input.workspace, this.threadId, runtimeInstructions(input), {
             approvalPolicyOverride: this.approvalPolicyOverride,
             issue: input.issue,
           }),

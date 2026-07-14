@@ -16,6 +16,7 @@ import {
 import { resolveWorkflowConfig } from '../src/server/symphony/config'
 import { parseWorkflow } from '../src/server/symphony/workflow'
 import type { AgentRuntimeEvent, IssueTracker, Workspace } from '../src/server/symphony/types'
+import { createWorkPackageV1, runtimeInstructions } from '../src/server/symphony/workPackage'
 
 describe('Codex app-server runner adapter', () => {
   it('keeps a compatibility parser for simple quoted app-server commands', () => {
@@ -166,6 +167,70 @@ describe('Codex app-server runner adapter', () => {
         issue_title: 'Preserve issue metadata',
       },
     })
+  })
+
+  it('puts the complete Work Package projection into turn/start and preserves legacy prompts', () => {
+    const config = resolveDemoConfig([
+      'agent:',
+      '  runner: codex',
+      'codex:',
+      '  command: codex app-server',
+      'demo:',
+      '  mock_tracker: false',
+    ])
+    const workspace: Workspace = {
+      path: path.resolve('workspaces/SYM-WORK-PACKAGE'),
+      workspace_key: 'SYM-WORK-PACKAGE',
+      created_now: false,
+    }
+    const issue = issueFixture('issue-work-package', 'SYM-WORK-PACKAGE')
+    const workPackage = createWorkPackageV1({
+      issue,
+      workspace,
+      repository: 'owner/repo',
+      repository_contract: {
+        source: { kind: 'file', path: '.hermes/repository.yaml' },
+        digest: `sha256:${'a'.repeat(64)}`,
+        contract: {
+          api_version: 'hermes/v1',
+          context: ['CONTEXT.md'],
+          capabilities: [{ id: 'github.repository-change', version: '1.0.0' }],
+          verifiers: [{ id: 'tests', run: 'npm test' }],
+          policies: { protected_paths: ['migrations/'] },
+        },
+      },
+      attempt: 1,
+      turn_number: 2,
+      continuation: true,
+      instructions: 'Implement and verify the requested change.',
+    })
+    const projected = runtimeInstructions({ prompt: 'ignored legacy prompt', work_package: workPackage })
+    const turnParams = buildTurnStartParams(config, workspace, 'thread-work-package', projected)
+
+    expect(turnParams).toMatchObject({
+      input: [{ type: 'text', text: projected }],
+    })
+    expect(parseProjectedWorkPackage(projected)).toEqual(workPackage)
+    expect(parseProjectedWorkPackage(projected)).toMatchObject({
+      digest: workPackage.digest,
+      task: { id: issue.id, identifier: issue.identifier },
+      repository_contract: {
+        value: {
+          verifiers: [{ id: 'tests', run: 'npm test' }],
+          policies: { protected_paths: ['migrations/'] },
+        },
+      },
+      instructions: 'Implement and verify the requested change.',
+    })
+
+    expect(
+      buildTurnStartParams(
+        config,
+        workspace,
+        'thread-legacy',
+        runtimeInstructions({ prompt: 'Legacy prompt only.' }),
+      ),
+    ).toMatchObject({ input: [{ type: 'text', text: 'Legacy prompt only.' }] })
   })
 
   it('builds a bounded one-line app-server thread name from issue context', () => {
@@ -1326,6 +1391,19 @@ function issueFixture(id: string, identifier: string) {
     created_at: null,
     updated_at: null,
   }
+}
+
+function parseProjectedWorkPackage(text: string): unknown {
+  const startMarker = 'BEGIN_HERMES_WORK_PACKAGE_V1_JSON\n'
+  const endMarker = '\nEND_HERMES_WORK_PACKAGE_V1_JSON'
+  const start = text.indexOf(startMarker)
+  const end = text.indexOf(endMarker)
+
+  if (start < 0 || end < start) {
+    throw new Error('expected a complete Hermes Work Package projection')
+  }
+
+  return JSON.parse(text.slice(start + startMarker.length, end))
 }
 
 function restoreEnv(key: string, value: string | undefined): void {

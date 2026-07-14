@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { CodexAppServerRunner } from './codexAppServerRunner'
 import { isMutableMemoryTracker } from './memoryTracker'
 import { isMutableMockTracker } from './mockTracker'
+import { runtimeInstructions, type WorkPackageV1 } from './workPackage'
 import type {
   AgentRuntimeEvent,
   EffectiveConfig,
@@ -16,6 +17,7 @@ export type AgentRunInput = {
   workspace: Workspace
   worker_host?: string | null
   prompt: string
+  work_package?: WorkPackageV1 | null
   turn_number: number
   continuation: boolean
   attempt: number | null
@@ -25,7 +27,7 @@ export type AgentRunInput = {
   emit: (event: AgentRuntimeEvent) => void
 }
 
-export type AgentSessionInput = Omit<AgentRunInput, 'prompt' | 'turn_number' | 'continuation'>
+export type AgentSessionInput = Omit<AgentRunInput, 'prompt' | 'work_package' | 'turn_number' | 'continuation'>
 
 export type AgentSession = {
   run(input: AgentRunInput): Promise<void>
@@ -77,6 +79,7 @@ export class SimulatedAgentRunner implements AgentRunner {
       run: async (input) => {
         const turnId = `turn-${randomUUID()}`
         const sessionId = `${threadId}-${turnId}`
+        const instructions = runtimeInstructions(input)
 
         if (!started) {
           started = true
@@ -87,9 +90,9 @@ export class SimulatedAgentRunner implements AgentRunner {
             thread_id: threadId,
             message: `${input.issue.identifier}: session initialized`,
             usage: {
-              input_tokens: Math.max(input.prompt.length / 4, 1),
+              input_tokens: Math.max(instructions.length / 4, 1),
               output_tokens: 0,
-              total_tokens: Math.max(input.prompt.length / 4, 1),
+              total_tokens: Math.max(instructions.length / 4, 1),
             },
           })
         }
@@ -127,9 +130,9 @@ export class SimulatedAgentRunner implements AgentRunner {
             ? 'Simulated continuation turn completed'
             : 'Simulated proof of work collected',
           usage: {
-            input_tokens: Math.ceil(input.prompt.length / 4) + 420,
+            input_tokens: Math.ceil(instructions.length / 4) + 420,
             output_tokens: 310,
-            total_tokens: Math.ceil(input.prompt.length / 4) + 730,
+            total_tokens: Math.ceil(instructions.length / 4) + 730,
           },
           rate_limits: {
             model: 'simulated',
